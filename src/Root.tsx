@@ -1,29 +1,28 @@
-import React from 'react';
-import { Composition, staticFile } from 'remotion';
-import { getAudioDurationInSeconds } from '@remotion/media-utils';
-import { Scene } from './Scene';
+import React from "react";
+import { Composition } from "remotion";
+import * as SceneModule from "./Scene";
 
 export const RemotionRoot: React.FC = () => {
+  const config = (SceneModule as any).VIDEO_CONFIG || {};
+  const durationInFrames =
+    config.durationInFrames ||
+    (SceneModule as any).DURATION_IN_FRAMES ||
+    1680;
+  const fps = config.fps || 30;
+  const width = config.width || 1080;
+  const height = config.height || 1920;
+
+  const MainComponent =
+    (SceneModule as any).Scene || (SceneModule as any).default;
+
   return (
     <Composition
       id="MyComp"
-      component={Scene}
-      durationInFrames={300}
-      fps={30}
-      width={1080}
-      height={1920}
-      calculateMetadata={async () => {
-        try {
-          const duration = await getAudioDurationInSeconds(staticFile('audio.mp3'));
-          return {
-            durationInFrames: Math.ceil(duration * 30),
-          };
-        } catch {
-          return {
-            durationInFrames: 300,
-          };
-        }
-      }}
+      component={MainComponent}
+      durationInFrames={durationInFrames}
+      fps={fps}
+      width={width}
+      height={height}
     />
   );
 };
