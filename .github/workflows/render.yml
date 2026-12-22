@@ -5,6 +5,7 @@ on:
     paths:
       - 'src/**'
       - 'public/**'
+      - 'package.json'
       - '.github/workflows/render.yml'
   workflow_dispatch:
 
