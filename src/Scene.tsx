@@ -2209,19 +2209,6 @@ export const Scene: React.FC = () => {
     <div style={{ width, height, position: 'relative', backgroundColor: '#0f172a', overflow: 'hidden' }}>
       {/* Primary Voiceover */}
       <Audio src={staticFile('audio.mp3')} volume={1.0} />
-
-      {/* Synchronized SFX Sequences */}
-      {SFX_CUES.map((cue, idx) => {
-        const remaining = durationInFrames - cue.from;
-        if (remaining < 5) return null;
-        const len = Math.min(cue.maxLen, remaining);
-        return (
-          <Sequence key={`${cue.file}-${idx}`} from={cue.from} durationInFrames={len}>
-            <Audio src={staticFile(cue.file)} volume={cue.volume} />
-          </Sequence>
-        );
-      })}
-
       {/* 3D Canvas (Headless Chromium --gl=swangle Safe) */}
       <ThreeCanvas
         width={width}
