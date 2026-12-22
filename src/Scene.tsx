@@ -1,280 +1,825 @@
-import React, {useMemo, useState} from 'react';
-import {Audio, Sequence, continueRender, delayRender, interpolate, useCurrentFrame, useVideoConfig} from 'remotion';
+import React, { useLayoutEffect, useMemo, useRef } from 'react';
+import {
+  Audio,
+  Sequence,
+  interpolate,
+  spring,
+  staticFile,
+  useCurrentFrame,
+  useVideoConfig,
+} from 'remotion';
+import { ThreeCanvas } from '@remotion/three';
 import * as THREE from 'three';
-import {ThreeCanvas} from '@remotion/three';
-import {useThree} from '@react-three/fiber';
-import {Billboard, Text} from '@react-three/drei';
-import {Bloom, EffectComposer, Vignette} from '@react-three/postprocessing';
 
-/* ============================ AUDIO ENGINE ============================ */
-const SR = 44100;
-const BAR = 56.25; // one bar at 128 BPM, in frames at 30fps
+// ---------------------------------------------------------------------------
+// DETERMINISTIC HELPERS & CAMERA RIG
+// ---------------------------------------------------------------------------
 
-const seeded = (n: number): number => {
-  const s = Math.sin(n * 127.1 + 311.7) * 43758.5453;
-  return s - Math.floor(s);
-};
+function seededRandom(seed: number): number {
+  const x = Math.sin(seed * 12.9898 + 78.233) * 43758.5453;
+  return x - Math.floor(x);
+}
 
-const createWavDataUri = (dur: number, fn: (t: number, noise: number, low: number) => number): string => {
-  const n = Math.floor(SR * dur);
-  const bytes = new Uint8Array(44 + n * 2);
-  const view = new DataView(bytes.buffer);
-  const str = (o: number, s: string) => {
-    for (let i = 0; i < s.length; i++) view.setUint8(o + i, s.charCodeAt(i));
+function clampLerp(frame: number, input: number[], output: number[]): number {
+  return interpolate(frame, input, output, {
+    extrapolateLeft: 'clamp',
+    extrapolateRight: 'clamp',
+  });
+}
+
+function smoothStep(t: number): number {
+  const c = Math.max(0, Math.min(1, t));
+  return c * c * (3 - 2 * c);
+}
+
+function easeOutCubic(t: number): number {
+  const c = Math.max(0, Math.min(1, t));
+  return 1 - Math.pow(1 - c, 3);
+}
+
+function shakeOffset(frame: number, trigger: number, duration: number, amp: number): [number, number, number] {
+  const local = frame - trigger;
+  if (local < 0 || local > duration) return [0, 0, 0];
+  const decay = Math.pow(1 - local / duration, 2.2) * amp;
+  return [
+    Math.sin(local * 2.9 + 0.7) * decay,
+    Math.cos(local * 3.7 + 1.3) * decay * 0.85,
+    Math.sin(local * 4.3 + 2.1) * decay * 0.4,
+  ];
+}
+
+const _camMat = new THREE.Matrix4();
+const _viewMat = new THREE.Matrix4();
+const _camShift = new THREE.Matrix4().makeTranslation(0, 0, 10);
+const _upVec = new THREE.Vector3(0, 1, 0);
+const _eyeVec = new THREE.Vector3();
+const _tgtVec = new THREE.Vector3();
+const _outPos = new THREE.Vector3();
+const _outQuat = new THREE.Quaternion();
+const _outScale = new THREE.Vector3();
+
+function computeWorldTransform(
+  eye: [number, number, number],
+  target: [number, number, number]
+): { position: [number, number, number]; quaternion: [number, number, number, number] } {
+  _eyeVec.set(eye[0], eye[1], eye[2]);
+  _tgtVec.set(target[0], target[1], target[2]);
+  _camMat.lookAt(_eyeVec, _tgtVec, _upVec);
+  _camMat.setPosition(_eyeVec);
+  _viewMat.copy(_camMat).invert();
+  _viewMat.premultiply(_camShift);
+  _viewMat.decompose(_outPos, _outQuat, _outScale);
+  return {
+    position: [_outPos.x, _outPos.y, _outPos.z],
+    quaternion: [_outQuat.x, _outQuat.y, _outQuat.z, _outQuat.w],
   };
-  str(0, 'RIFF');
-  view.setUint32(4, 36 + n * 2, true);
-  str(8, 'WAVE');
-  str(12, 'fmt ');
-  view.setUint32(16, 16, true);
-  view.setUint16(20, 1, true);
-  view.setUint16(22, 1, true);
-  view.setUint32(24, SR, true);
-  view.setUint32(28, SR * 2, true);
-  view.setUint16(32, 2, true);
-  view.setUint16(34, 16, true);
-  str(36, 'data');
-  view.setUint32(40, n * 2, true);
-  let low = 0;
-  let seed = 12345;
-  for (let i = 0; i < n; i++) {
-    seed = (seed * 16807) % 2147483647;
-    const noise = (seed / 2147483647) * 2 - 1;
-    low += (noise - low) * 0.08;
-    const edge = Math.min(1, i / 80, (n - i) / 200);
-    const v = Math.max(-1, Math.min(1, fn(i / SR, noise, low) * edge));
-    view.setInt16(44 + i * 2, v * 32767, true);
+}
+
+// ---------------------------------------------------------------------------
+// PROCEDURAL CANVAS TEXTURES (100% OFFLINE / HEADLESS SAFE)
+// ---------------------------------------------------------------------------
+
+function makeTextBadgeTexture(
+  text: string,
+  subtext: string,
+  bgColor: string,
+  borderColor: string,
+  textColor: string,
+  width = 512,
+  height = 192
+): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    ctx.clearRect(0, 0, width, height);
+    const pad = 12;
+    const r = 28;
+    ctx.beginPath();
+    ctx.moveTo(pad + r, pad);
+    ctx.lineTo(width - pad - r, pad);
+    ctx.quadraticCurveTo(width - pad, pad, width - pad, pad + r);
+    ctx.lineTo(width - pad, height - pad - r);
+    ctx.quadraticCurveTo(width - pad, height - pad, width - pad - r, height - pad);
+    ctx.lineTo(pad + r, height - pad);
+    ctx.quadraticCurveTo(pad, height - pad, pad, height - pad - r);
+    ctx.lineTo(pad, pad + r);
+    ctx.quadraticCurveTo(pad, pad, pad + r, pad);
+    ctx.closePath();
+    ctx.fillStyle = bgColor;
+    ctx.fill();
+    ctx.lineWidth = 10;
+    ctx.strokeStyle = borderColor;
+    ctx.stroke();
+
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    if (subtext) {
+      ctx.font = '900 58px Arial, Helvetica, sans-serif';
+      ctx.fillStyle = textColor;
+      ctx.fillText(text, width / 2, height * 0.4);
+      ctx.font = '800 34px Arial, Helvetica, sans-serif';
+      ctx.fillStyle = borderColor;
+      ctx.fillText(subtext, width / 2, height * 0.72);
+    } else {
+      ctx.font = '900 76px Arial, Helvetica, sans-serif';
+      ctx.fillStyle = textColor;
+      ctx.fillText(text, width / 2, height / 2 + 4);
+    }
   }
-  let bin = '';
-  for (let i = 0; i < bytes.length; i += 0x8000) {
-    bin += String.fromCharCode.apply(null, Array.from(bytes.subarray(i, i + 0x8000)));
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.needsUpdate = true;
+  return tex;
+}
+
+function makeFloorMarkerTexture(label: string): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 256;
+  canvas.height = 160;
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    ctx.clearRect(0, 0, 256, 160);
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.92)';
+    ctx.strokeStyle = '#38bdf8';
+    ctx.lineWidth = 8;
+    ctx.beginPath();
+    ctx.roundRect(12, 16, 232, 128, 22);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.font = '900 84px Arial, Helvetica, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = '#e0f2fe';
+    ctx.fillText(label, 128, 84);
   }
-  return 'data:audio/wav;base64,' + btoa(bin);
-};
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.needsUpdate = true;
+  return tex;
+}
 
-const sin = (f: number, t: number) => Math.sin(2 * Math.PI * f * t);
-const env = (t: number, k: number) => (t < 0 ? 0 : Math.exp(-t * k));
-const BEAT = 60 / 128;
+function makeChalkboardTexture(): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 1024;
+  canvas.height = 700;
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    // Deep slate chalkboard surface
+    const grad = ctx.createRadialGradient(512, 320, 60, 512, 350, 620);
+    grad.addColorStop(0, '#1e352f');
+    grad.addColorStop(1, '#12221e');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, 1024, 700);
 
-const kick = (t: number) => Math.tanh(3 * Math.sin(2 * Math.PI * (48 * t + 3.5 * (1 - env(t, 30)))) * env(t, 9));
-
-type Track = 'intro' | 'drop' | 'sun';
-
-const musicBar = (kind: Track): string =>
-  createWavDataUri(BEAT * 4, (t, noise, low) => {
-    const beat = Math.floor(t / BEAT);
-    const bt = t - beat * BEAT;
-    const e = Math.floor(t / (BEAT / 2));
-    const et = t - e * (BEAT / 2);
-    if (kind === 'sun') {
-      const chord = [261.6, 329.6, 392, 493.9].reduce((a, f) => a + sin(f, t) + 0.3 * sin(f * 2, t), 0) * 0.045;
-      const arp = [523, 659, 784, 988, 784, 659, 784, 1046][e % 8];
-      return chord + sin(arp, et) * env(et, 7) * 0.14;
+    // Subtle chalk dust streaks
+    ctx.strokeStyle = 'rgba(255,255,255,0.035)';
+    ctx.lineWidth = 18;
+    for (let i = 0; i < 12; i++) {
+      ctx.beginPath();
+      ctx.moveTo(40 + i * 75, 40 + (i % 3) * 140);
+      ctx.lineTo(180 + i * 70, 220 + (i % 2) * 280);
+      ctx.stroke();
     }
-    const bassNote = [55, 55, 65.4, 49][beat % 4];
-    const bass = Math.tanh(2.5 * sin(bassNote, bt)) * env(bt, 3.5);
-    const bell = [440, 440, 523, 440, 392, 440, 330, 392][e % 8];
-    const cow = (sin(bell, et) + 0.5 * sin(bell * 1.5, et)) * env(et, 14);
-    if (kind === 'intro') return bass * 0.22 + cow * 0.07 + (beat === 0 ? kick(bt) * 0.3 : 0);
-    const snare = beat % 2 === 1 ? (noise - low) * env(bt, 18) * 0.28 : 0;
-    const hat = (noise - low) * env(et, 60) * 0.12;
-    return Math.tanh(1.3 * (kick(bt) * 0.55 + bass * 0.32 + snare + hat + cow * 0.12)) * 0.8;
-  });
 
-const SOUNDS = {
-  intro: musicBar('intro'),
-  drop: musicBar('drop'),
-  sun: musicBar('sun'),
-  step: createWavDataUri(0.16, (t, _n, low) => low * env(t, 28) * 2 + sin(90, t) * env(t, 35) * 0.5),
-  chime: createWavDataUri(1.1, (t) => (sin(880, t) + sin(1318, t) * 0.6 + sin(1760, t) * 0.3) * env(t, 3.5) * 0.35),
-  pop: createWavDataUri(0.18, (t) => sin(420 + 1600 * t, t) * env(t, 22) * 0.7),
-  whoosh: createWavDataUri(0.55, (t, noise, low) => (low * 2.5 + noise * 0.1) * Math.sin((Math.PI * t) / 0.55) ** 2 * 0.7),
-  riser: createWavDataUri(1.4, (t, noise) => (sin(150 + 260 * t, t) * 0.25 + noise * 0.12) * (t / 1.4) ** 2),
-  slam: createWavDataUri(1.2, (t, noise, low) => Math.tanh(3 * (sin(42, t) * env(t, 4) + low * env(t, 9) * 3 + noise * env(t, 30) * 0.5)) * 0.85),
-  shatter: createWavDataUri(1.3, (t, noise, low) => {
-    let tink = 0;
-    for (let i = 0; i < 14; i++) {
-      const d = t - seeded(i) * 0.5;
-      if (d > 0) tink += sin(2200 + seeded(i + 40) * 4200, d) * env(d, 18) * 0.1;
+    // Top chalk header
+    ctx.font = 'bold 50px Arial, Helvetica, sans-serif';
+    ctx.fillStyle = '#e2e8f0';
+    ctx.textAlign = 'center';
+    ctx.fillText('“JUST JUMP!” MYTH', 512, 86);
+
+    ctx.strokeStyle = 'rgba(226, 232, 240, 0.5)';
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.moveTo(220, 112);
+    ctx.lineTo(804, 112);
+    ctx.stroke();
+
+    // Falling elevator box
+    ctx.strokeStyle = '#f8fafc';
+    ctx.lineWidth = 10;
+    ctx.strokeRect(260, 175, 310, 390);
+
+    // Speed lines beside falling box
+    ctx.strokeStyle = '#94a3b8';
+    ctx.lineWidth = 6;
+    [210, 232, 602, 624].forEach((x, idx) => {
+      ctx.beginPath();
+      ctx.moveTo(x, 190 + (idx % 2) * 40);
+      ctx.lineTo(x, 380 + (idx % 2) * 50);
+      ctx.stroke();
+    });
+
+    // Stickman jumping inside box
+    ctx.strokeStyle = '#fde047';
+    ctx.lineWidth = 11;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.arc(415, 290, 36, 0, Math.PI * 2);
+    ctx.stroke();
+    // Body
+    ctx.beginPath();
+    ctx.moveTo(415, 326);
+    ctx.lineTo(415, 425);
+    // Arms up
+    ctx.moveTo(415, 355);
+    ctx.lineTo(355, 310);
+    ctx.moveTo(415, 355);
+    ctx.lineTo(475, 310);
+    // Bent jumping legs
+    ctx.moveTo(415, 425);
+    ctx.lineTo(368, 480);
+    ctx.lineTo(385, 515);
+    ctx.moveTo(415, 425);
+    ctx.lineTo(462, 478);
+    ctx.lineTo(448, 515);
+    ctx.stroke();
+
+    // Small upward jump arrow
+    ctx.strokeStyle = '#4ade80';
+    ctx.lineWidth = 8;
+    ctx.beginPath();
+    ctx.moveTo(310, 485);
+    ctx.lineTo(310, 415);
+    ctx.lineTo(290, 440);
+    ctx.moveTo(310, 415);
+    ctx.lineTo(330, 440);
+    ctx.stroke();
+    ctx.font = 'bold 30px Arial, Helvetica, sans-serif';
+    ctx.fillStyle = '#4ade80';
+    ctx.fillText('↑ JUMP', 330, 388);
+
+    // Big downward velocity arrow on right
+    ctx.strokeStyle = '#f87171';
+    ctx.lineWidth = 18;
+    ctx.beginPath();
+    ctx.moveTo(745, 200);
+    ctx.lineTo(745, 495);
+    ctx.lineTo(695, 435);
+    ctx.moveTo(745, 495);
+    ctx.lineTo(795, 435);
+    ctx.stroke();
+
+    ctx.font = '900 72px Arial, Helvetica, sans-serif';
+    ctx.fillStyle = '#fca5a5';
+    ctx.fillText('60 MPH', 745, 578);
+
+    ctx.font = 'bold 36px Arial, Helvetica, sans-serif';
+    ctx.fillStyle = '#cbd5e1';
+    ctx.fillText('FLOOR IMPACT', 745, 628);
+
+    // Ground concrete bar
+    ctx.fillStyle = '#64748b';
+    ctx.fillRect(190, 588, 450, 26);
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.needsUpdate = true;
+  return tex;
+}
+
+function makeSteelWallTexture(): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 512;
+  canvas.height = 512;
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    ctx.fillStyle = '#1e293b';
+    ctx.fillRect(0, 0, 512, 512);
+
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 6;
+    for (let y = 0; y <= 512; y += 128) {
+      ctx.beginPath();
+      ctx.moveTo(0, y);
+      ctx.lineTo(512, y);
+      ctx.stroke();
     }
-    return tink + (noise - low) * env(t, 7) * 0.4;
-  }),
-  thunder: createWavDataUri(2.2, (t, noise, low) => (noise - low) * env(t, 22) * 0.5 + low * env(t, 1.6) * 2.2),
-  snap: createWavDataUri(0.9, (t, noise) => noise * env(t, 25) * 0.7 + sin(1200 - 700 * t, t) * env(t, 6) * 0.35),
-  dissolve: createWavDataUri(1.8, (t, noise, low) => (noise - low) * 0.18 * Math.sin((Math.PI * t) / 1.8) + sin(300 - 110 * t, t) * env(t, 2) * 0.2),
-  rain: createWavDataUri(2, (_t, noise, low) => (noise * 0.35 - low) * 0.22),
-};
-
-const SFX: Array<[number, keyof typeof SOUNDS, number]> = [
-  [8, 'step', 0.4], [20, 'step', 0.4], [32, 'step', 0.4], [48, 'whoosh', 0.35], [88, 'chime', 0.55], [92, 'pop', 0.5],
-  [120, 'whoosh', 0.4], [134, 'pop', 0.45], [146, 'pop', 0.45], [158, 'pop', 0.45], [196, 'chime', 0.3],
-  [228, 'riser', 0.6], [276, 'slam', 0.9], [280, 'shatter', 0.7], [292, 'whoosh', 0.6],
-  [342, 'step', 0.5], [354, 'step', 0.5], [366, 'step', 0.5], [378, 'step', 0.5], [390, 'step', 0.5], [402, 'step', 0.5],
-  [412, 'whoosh', 0.5], [420, 'thunder', 0.4], [436, 'slam', 0.45], [471, 'slam', 0.5],
-  [492, 'whoosh', 0.55], [504, 'thunder', 0.35], [540, 'snap', 0.8], [544, 'chime', 0.45],
-  [584, 'thunder', 0.45], [600, 'step', 0.4], [624, 'step', 0.4], [648, 'step', 0.4], [672, 'step', 0.4],
-  [692, 'thunder', 0.55], [724, 'whoosh', 0.45], [764, 'dissolve', 0.7],
-  [850, 'riser', 0.35], [868, 'chime', 0.6], [962, 'pop', 0.3], [990, 'chime', 0.35],
-];
-
-const SoundTrack: React.FC = () => {
-  const bars: React.ReactNode[] = [];
-  const addBars = (from: number, to: number, key: Track, volume: number) => {
-    for (let i = 0; Math.round(from + i * BAR) < to; i++) {
-      const s = Math.round(from + i * BAR);
-      const len = Math.min(to, Math.round(from + (i + 1) * BAR)) - s;
-      bars.push(
-        <Sequence key={`${key}${i}`} from={s} durationInFrames={len}>
-          <Audio src={SOUNDS[key]} volume={volume} />
-        </Sequence>,
-      );
+    for (let x = 0; x <= 512; x += 256) {
+      ctx.beginPath();
+      ctx.moveTo(x, 0);
+      ctx.lineTo(x, 512);
+      ctx.stroke();
     }
-  };
-  addBars(0, 258, 'intro', 0.5);
-  addBars(270, 810, 'drop', 0.55);
-  addBars(852, 1050, 'sun', 0.7);
-  return (
-    <>
-      {bars}
-      {Array.from({length: 8}, (_, i) => (
-        <Sequence key={`rain${i}`} from={330 + i * 60} durationInFrames={60}>
-          <Audio src={SOUNDS.rain} volume={0.35} />
-        </Sequence>
-      ))}
-      {SFX.map(([from, key, volume]) => (
-        <Sequence key={`${key}-${from}`} from={from} durationInFrames={Math.min(70, 1050 - from)}>
-          <Audio src={SOUNDS[key]} volume={volume} />
-        </Sequence>
-      ))}
-    </>
-  );
-};
+    // Rivets
+    ctx.fillStyle = '#334155';
+    for (let y = 16; y < 512; y += 128) {
+      for (let x = 18; x < 512; x += 48) {
+        ctx.beginPath();
+        ctx.arc(x, y, 5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.beginPath();
+        ctx.arc(x, y + 96, 5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(2, 4);
+  tex.needsUpdate = true;
+  return tex;
+}
 
-/* ============================ MATH HELPERS ============================ */
-type V3 = [number, number, number];
+function makeCableTexture(): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 128;
+  canvas.height = 256;
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    ctx.fillStyle = '#475569';
+    ctx.fillRect(0, 0, 128, 256);
+    ctx.strokeStyle = '#94a3b8';
+    ctx.lineWidth = 10;
+    for (let i = -256; i < 384; i += 28) {
+      ctx.beginPath();
+      ctx.moveTo(0, i);
+      ctx.lineTo(128, i + 72);
+      ctx.stroke();
+    }
+    ctx.strokeStyle = '#1e293b';
+    ctx.lineWidth = 6;
+    for (let i = -256; i < 384; i += 28) {
+      ctx.beginPath();
+      ctx.moveTo(0, i + 12);
+      ctx.lineTo(128, i + 84);
+      ctx.stroke();
+    }
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(1, 6);
+  tex.needsUpdate = true;
+  return tex;
+}
 
-const clampOpts = {extrapolateLeft: 'clamp', extrapolateRight: 'clamp'} as const;
-const kf = (f: number, i: number[], o: number[]) => interpolate(f, i, o, clampOpts);
-const ease = (f: number, a: number, b: number) => {
-  const t = kf(f, [a, b], [0, 1]);
-  return t * t * (3 - 2 * t);
-};
-const mix = (a: number, b: number, t: number) => a + (b - a) * t;
-const mix3 = (a: V3, b: V3, t: number): V3 => [mix(a[0], b[0], t), mix(a[1], b[1], t), mix(a[2], b[2], t)];
-const stairY = (x: number) => Math.max(0, Math.min(14, (x - 12) * 0.875));
+function makeWoodPanelTexture(): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 512;
+  canvas.height = 512;
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    ctx.fillStyle = '#3b2416';
+    ctx.fillRect(0, 0, 512, 512);
+    for (let x = 0; x < 512; x += 64) {
+      ctx.fillStyle = x % 128 === 0 ? '#452b1b' : '#352014';
+      ctx.fillRect(x, 0, 62, 512);
+      ctx.strokeStyle = '#1f120b';
+      ctx.lineWidth = 3;
+      ctx.strokeRect(x, 0, 64, 512);
+    }
+    // Art Deco brass inlay trim lines
+    ctx.strokeStyle = '#b45309';
+    ctx.lineWidth = 8;
+    ctx.strokeRect(24, 24, 464, 464);
+    ctx.strokeStyle = '#f59e0b';
+    ctx.lineWidth = 3;
+    ctx.strokeRect(36, 36, 440, 440);
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.needsUpdate = true;
+  return tex;
+}
 
-/* ============================ CHARACTER RIG ============================ */
-type Pose = {
-  lean: number; head: number;
-  shL: number; shR: number; elL: number; elR: number;
-  hipL: number; hipR: number; knL: number; knR: number;
-  spread: number; cross: number;
-};
+// ---------------------------------------------------------------------------
+// RICK'S CLIPS 3D OUTLINE CAPSULE STICKMAN CHARACTER
+// ---------------------------------------------------------------------------
 
-const IDLE: Pose = {lean: 0.02, head: 0, shL: 0.04, shR: -0.04, elL: 0.12, elR: 0.12, hipL: 0, hipR: 0, knL: 0, knR: 0, spread: 0.09, cross: 0};
-const pose = (p: Partial<Pose>): Pose => ({...IDLE, ...p});
+interface StickmanMeshPartProps {
+  geometry: React.ReactNode;
+  position?: [number, number, number];
+  rotation?: [number, number, number];
+  scale?: [number, number, number];
+  color: string;
+  outlineScale?: number;
+  roughness?: number;
+  metalness?: number;
+  emissive?: string;
+  emissiveIntensity?: number;
+}
 
-const blend = (a: Pose, b: Pose, t: number): Pose => {
-  const out = {...a};
-  (Object.keys(out) as Array<keyof Pose>).forEach((k) => {
-    out[k] = mix(a[k], b[k], t);
-  });
-  return out;
-};
-
-const walk = (phase: number, amp = 1): Pose =>
-  pose({
-    lean: 0.08 * amp,
-    hipL: 0.55 * amp * Math.sin(phase),
-    hipR: -0.55 * amp * Math.sin(phase),
-    knL: amp * (0.1 + 0.8 * Math.max(0, Math.cos(phase))),
-    knR: amp * (0.1 + 0.8 * Math.max(0, -Math.cos(phase))),
-    shL: -0.45 * amp * Math.sin(phase),
-    shR: 0.45 * amp * Math.sin(phase),
-    elL: 0.35,
-    elR: 0.35,
-  });
-
-const SIT = pose({lean: -0.1, hipL: 1.5, hipR: 1.45, knL: 1.5, knR: 1.45, shL: 0.4, shR: 0.35, elL: 1, elR: 1.1});
-
-const hipHeight = (p: Pose) => {
-  const leg = (h: number, k: number) => 0.55 * Math.cos(h) + 0.55 * Math.cos(h - k);
-  return Math.max(0.3, leg(p.hipL, p.knL), leg(p.hipR, p.knR)) + 0.07;
-};
-
-type Skin = {fill: string; line: string; emissive: string; glow: number; lineGlow: boolean};
-const HERO: Skin = {fill: '#F8F9FA', line: '#141B2E', emissive: '#8A93B0', glow: 0.22, lineGlow: false};
-const EGO: Skin = {fill: '#FF2A5F', line: '#FFB703', emissive: '#FF2A5F', glow: 0.55, lineGlow: true};
-const CROWD: Skin = {fill: '#D5D9E4', line: '#141B2E', emissive: '#59627E', glow: 0.25, lineGlow: false};
-
-const Fill: React.FC<{s: Skin}> = ({s}) => (
-  <meshStandardMaterial color={s.fill} roughness={0.4} metalness={0.05} emissive={s.emissive} emissiveIntensity={s.glow} depthWrite depthTest />
-);
-const Line: React.FC<{s: Skin}> = ({s}) => (
-  <meshBasicMaterial color={s.line} side={THREE.BackSide} toneMapped={!s.lineGlow} depthWrite depthTest />
-);
-
-/* Capsule segment with an ink outline. Spans from y=0 to y=len (dir=1) or down (dir=-1). */
-const Limb: React.FC<{len: number; r: number; s: Skin; dir?: 1 | -1}> = ({len, r, s, dir = -1}) => (
-  <group position={[0, (dir * len) / 2, 0]}>
-    <mesh castShadow>
-      <capsuleGeometry args={[r, len, 6, 14]} />
-      <Fill s={s} />
+const OutlinedPart: React.FC<StickmanMeshPartProps> = ({
+  geometry,
+  position = [0, 0, 0],
+  rotation = [0, 0, 0],
+  scale = [1, 1, 1],
+  color,
+  outlineScale = 1.09,
+  roughness = 0.45,
+  metalness = 0.05,
+  emissive = '#000000',
+  emissiveIntensity = 0,
+}) => (
+  <group position={position} rotation={rotation} scale={scale}>
+    <mesh castShadow receiveShadow>
+      {geometry}
+      <meshStandardMaterial
+        color={color}
+        roughness={roughness}
+        metalness={metalness}
+        emissive={emissive}
+        emissiveIntensity={emissiveIntensity}
+        depthWrite={true}
+        depthTest={true}
+      />
     </mesh>
-    <mesh>
-      <capsuleGeometry args={[r + 0.028, len, 6, 14]} />
-      <Line s={s} />
+    <mesh scale={[outlineScale, outlineScale, outlineScale]}>
+      {geometry}
+      <meshBasicMaterial
+        color="#05070b"
+        side={THREE.BackSide}
+        depthWrite={true}
+        depthTest={true}
+      />
     </mesh>
   </group>
 );
 
-const Ball: React.FC<{r: number; s: Skin; p: V3; sc?: V3}> = ({r, s, p, sc = [1, 1, 1]}) => (
-  <group position={p} scale={sc}>
-    <mesh castShadow>
-      <sphereGeometry args={[r, 24, 20]} />
-      <Fill s={s} />
-    </mesh>
-    <mesh>
-      <sphereGeometry args={[r + 0.03, 24, 20]} />
-      <Line s={s} />
-    </mesh>
-  </group>
-);
+interface StickmanProps {
+  position?: [number, number, number];
+  rotation?: [number, number, number];
+  scale?: number;
+  bodyColor?: string;
+  torsoColor?: string;
+  expression?: 'smug' | 'shock' | 'scared' | 'happy';
+  glasses?: boolean;
+  isBetty?: boolean;
+  bandage?: boolean;
+  pose?: 'stand' | 'point' | 'recoil' | 'brace' | 'celebrate';
+  frame?: number;
+}
 
-const Man: React.FC<{at: V3; yaw: number; p: Pose; s: Skin; scale?: number; hip?: number; tipZ?: number}> = ({at, yaw, p, s, scale = 1, hip, tipZ = 0}) => {
-  const h = hip ?? hipHeight(p);
-  const arm = (side: 1 | -1, sh: number, el: number) => (
-    <group position={[side * 0.14, 0.68, 0]} rotation={[-sh, 0, side * (p.spread - p.cross * 0.5)]}>
-      <Limb len={0.42} r={0.058} s={s} />
-      <group position={[0, -0.42, 0]} rotation={[-el, 0, -side * p.cross * 1.5]}>
-        <Limb len={0.4} r={0.052} s={s} />
-        <Ball r={0.075} s={s} p={[0, -0.42, 0]} />
-      </group>
-    </group>
-  );
-  const leg = (side: 1 | -1, hp: number, kn: number) => (
-    <group position={[side * 0.085, 0, 0]} rotation={[-hp, 0, 0]}>
-      <Limb len={0.55} r={0.066} s={s} />
-      <group position={[0, -0.55, 0]} rotation={[kn, 0, 0]}>
-        <Limb len={0.55} r={0.058} s={s} />
-        <Ball r={0.07} s={s} p={[0, -0.55, 0.07]} sc={[1, 0.8, 2]} />
-      </group>
-    </group>
-  );
+const Stickman: React.FC<StickmanProps> = ({
+  position = [0, 0, 0],
+  rotation = [0, 0, 0],
+  scale = 1,
+  bodyColor = '#f4f6fa',
+  torsoColor = '#e2e8f0',
+  expression = 'smug',
+  glasses = false,
+  isBetty = false,
+  bandage = false,
+  pose = 'stand',
+  frame = 0,
+}) => {
+  const breathe = Math.sin(frame * 0.12) * 0.02;
+  const tremble = pose === 'brace' ? Math.sin(frame * 1.9) * 0.018 : 0;
+
+  // Pose joint rotations
+  let torsoRot: [number, number, number] = [0, 0, 0];
+  let torsoY = 1.15 + breathe;
+  let headRot: [number, number, number] = [0, 0, 0];
+  let lShoulderRot: [number, number, number] = [0.05, 0, 0.18];
+  let lElbowRot: [number, number, number] = [-0.2, 0, 0];
+  let rShoulderRot: [number, number, number] = [0.05, 0, -0.18];
+  let rElbowRot: [number, number, number] = [-0.2, 0, 0];
+  let lHipRot: [number, number, number] = [0, 0, 0.06];
+  let lKneeRot: [number, number, number] = [0, 0, 0];
+  let rHipRot: [number, number, number] = [0, 0, -0.06];
+  let rKneeRot: [number, number, number] = [0, 0, 0];
+
+  if (pose === 'point') {
+    torsoRot = [0.04, 0.12, 0];
+    headRot = [-0.08, 0.12, 0];
+    lShoulderRot = [-0.25, 0, 0.35];
+    lElbowRot = [-0.8, 0, 0];
+    rShoulderRot = [-2.05, 0.1, -0.25];
+    rElbowRot = [-0.35, 0, 0];
+  } else if (pose === 'recoil') {
+    torsoRot = [-0.18, -0.1, 0];
+    torsoY = 1.1;
+    headRot = [-0.15, 0.05, 0.08];
+    lShoulderRot = [-1.1, 0, 0.7];
+    lElbowRot = [-0.9, 0, 0];
+    rShoulderRot = [-1.15, 0, -0.75];
+    rElbowRot = [-0.95, 0, 0];
+    lHipRot = [-0.15, 0, 0.1];
+    lKneeRot = [0.25, 0, 0];
+    rHipRot = [-0.05, 0, -0.1];
+    rKneeRot = [0.15, 0, 0];
+  } else if (pose === 'brace') {
+    // Grounded curled-up tucked pose inside corner
+    torsoY = 0.62 + tremble * 0.5;
+    torsoRot = [0.42, 0, 0];
+    headRot = [0.32, 0.15, tremble * 2];
+    lHipRot = [-1.72, -0.14, 0.12];
+    lKneeRot = [1.85, 0, 0];
+    rHipRot = [-1.72, 0.14, -0.12];
+    rKneeRot = [1.85, 0, 0];
+    lShoulderRot = [-1.15, -0.28, 0.25];
+    lElbowRot = [-1.05, 0, 0];
+    rShoulderRot = [-1.15, 0.28, -0.25];
+    rElbowRot = [-1.05, 0, 0];
+  } else if (pose === 'celebrate') {
+    const bob = Math.abs(Math.sin(frame * 0.16)) * 0.06;
+    torsoY = 1.18 + bob;
+    headRot = [-0.06, 0, 0];
+    lShoulderRot = [-0.3, 0, 0.38];
+    lElbowRot = [-0.55, 0, 0];
+    // Right arm lifted holding golden trophy
+    rShoulderRot = [-2.25, 0.05, -0.15];
+    rElbowRot = [-0.45, 0, 0];
+    lHipRot = [0, 0, 0.08];
+    rHipRot = [0, 0, -0.08];
+  }
+
   return (
-    <group position={at} rotation={[0, 0, tipZ]} scale={scale}>
-      <group rotation={[0, yaw, 0]}>
-        <group position={[0, h, 0]}>
-          {leg(-1, p.hipL, p.knL)}
-          {leg(1, p.hipR, p.knR)}
-          <group rotation={[p.lean, 0, 0]}>
-            <Limb len={0.7} r={0.1} s={s} dir={1} />
-            {arm(-1, p.shL, p.elL)}
-            {arm(1, p.shR, p.elR)}
-            <group position={[0, 0.78, 0]} rotation={[-p.head, 0, 0]}>
-              <Limb len={0.12} r={0.045} s={s} dir={1} />
-              <Ball r={0.22} s={s} p={[0, 0.32, 0]} />
+    <group position={[position[0] + tremble, position[1], position[2]]} rotation={rotation} scale={scale}>
+      {/* Torso root */}
+      <group position={[0, torsoY, 0]} rotation={torsoRot}>
+        {/* Rounded pill torso */}
+        <OutlinedPart
+          geometry={<capsuleGeometry args={[0.25, 0.48, 12, 18]} />}
+          color={torsoColor}
+          outlineScale={1.08}
+        />
+
+        {/* Betty Lou Vintage Operator Uniform Accents */}
+        {isBetty && (
+          <>
+            {/* Red/burgundy bowtie / scarf accent */}
+            <mesh position={[0, 0.26, 0.24]} castShadow>
+              <boxGeometry args={[0.22, 0.07, 0.05]} />
+              <meshStandardMaterial color="#dc2626" roughness={0.5} depthWrite={true} depthTest={true} />
+            </mesh>
+            {/* Brass uniform buttons */}
+            {[0.12, -0.04, -0.18].map((by) => (
+              <mesh key={by} position={[0, by, 0.255]}>
+                <sphereGeometry args={[0.028, 10, 10]} />
+                <meshStandardMaterial
+                  color="#facc15"
+                  metalness={0.8}
+                  roughness={0.25}
+                  depthWrite={true}
+                  depthTest={true}
+                />
+              </mesh>
+            ))}
+            {/* Flared operator skirt hem */}
+            <OutlinedPart
+              position={[0, -0.34, 0]}
+              geometry={<cylinderGeometry args={[0.26, 0.36, 0.28, 18]} />}
+              color="#1e3a5f"
+              outlineScale={1.06}
+            />
+          </>
+        )}
+
+        {/* Head */}
+        <group position={[0, 0.72, 0]} rotation={headRot}>
+          <OutlinedPart
+            geometry={<sphereGeometry args={[0.37, 22, 18]} />}
+            color={bodyColor}
+            outlineScale={1.07}
+            roughness={0.35}
+          />
+
+          {/* Betty hair bob + vintage operator pillbox cap */}
+          {isBetty && (
+            <>
+              <OutlinedPart
+                position={[0, 0.08, -0.1]}
+                geometry={<sphereGeometry args={[0.36, 18, 14]} />}
+                color="#451a03"
+                outlineScale={1.06}
+              />
+              {/* Side curls */}
+              <OutlinedPart
+                position={[-0.31, -0.1, -0.06]}
+                geometry={<sphereGeometry args={[0.14, 12, 12]} />}
+                color="#451a03"
+                outlineScale={1.08}
+              />
+              <OutlinedPart
+                position={[0.31, -0.1, -0.06]}
+                geometry={<sphereGeometry args={[0.14, 12, 12]} />}
+                color="#451a03"
+                outlineScale={1.08}
+              />
+              {/* Operator hat */}
+              <OutlinedPart
+                position={[0, 0.31, 0.02]}
+                rotation={[-0.12, 0, 0]}
+                geometry={<cylinderGeometry args={[0.21, 0.23, 0.14, 16]} />}
+                color="#1e3a5f"
+                outlineScale={1.08}
+              />
+              <mesh position={[0, 0.31, 0.21]}>
+                <boxGeometry args={[0.11, 0.05, 0.03]} />
+                <meshStandardMaterial color="#facc15" metalness={0.8} roughness={0.25} depthWrite={true} depthTest={true} />
+              </mesh>
+              {bandage && (
+                <mesh position={[0.18, 0.2, 0.29]} rotation={[0.1, 0.45, -0.35]}>
+                  <boxGeometry args={[0.22, 0.075, 0.04]} />
+                  <meshStandardMaterial color="#fef3c7" roughness={0.85} depthWrite={true} depthTest={true} />
+                </mesh>
+              )}
+            </>
+          )}
+
+          {/* Expressive Eyes & Eyebrows */}
+          {expression === 'scared' ? (
+            <>
+              {/* Squeezed shut anxious eyes */}
+              <mesh position={[-0.12, 0.04, 0.34]} rotation={[0, 0, 0.32]}>
+                <boxGeometry args={[0.11, 0.028, 0.02]} />
+                <meshBasicMaterial color="#09090b" depthWrite={true} depthTest={true} />
+              </mesh>
+              <mesh position={[0.12, 0.04, 0.34]} rotation={[0, 0, -0.32]}>
+                <boxGeometry args={[0.11, 0.028, 0.02]} />
+                <meshBasicMaterial color="#09090b" depthWrite={true} depthTest={true} />
+              </mesh>
+              {/* Worried angled brows */}
+              <mesh position={[-0.12, 0.14, 0.33]} rotation={[0, 0, 0.4]}>
+                <boxGeometry args={[0.12, 0.026, 0.02]} />
+                <meshBasicMaterial color="#09090b" depthWrite={true} depthTest={true} />
+              </mesh>
+              <mesh position={[0.12, 0.14, 0.33]} rotation={[0, 0, -0.4]}>
+                <boxGeometry args={[0.12, 0.026, 0.02]} />
+                <meshBasicMaterial color="#09090b" depthWrite={true} depthTest={true} />
+              </mesh>
+              {/* Grimace mouth */}
+              <mesh position={[0, -0.1, 0.34]}>
+                <boxGeometry args={[0.13, 0.036, 0.02]} />
+                <meshBasicMaterial color="#09090b" depthWrite={true} depthTest={true} />
+              </mesh>
+            </>
+          ) : (
+            <>
+              {/* Pupils */}
+              <mesh position={[-0.115, 0.04, 0.345]}>
+                <sphereGeometry args={[expression === 'shock' ? 0.052 : 0.038, 12, 12]} />
+                <meshBasicMaterial color="#05070b" depthWrite={true} depthTest={true} />
+              </mesh>
+              <mesh position={[0.115, 0.04, 0.345]}>
+                <sphereGeometry args={[expression === 'shock' ? 0.052 : 0.038, 12, 12]} />
+                <meshBasicMaterial color="#05070b" depthWrite={true} depthTest={true} />
+              </mesh>
+              {/* Eyebrows */}
+              <mesh
+                position={[-0.115, expression === 'shock' ? 0.18 : 0.135, 0.335]}
+                rotation={[0, 0, expression === 'smug' ? -0.2 : expression === 'shock' ? 0.25 : 0.12]}
+              >
+                <boxGeometry args={[0.12, 0.028, 0.02]} />
+                <meshBasicMaterial color="#05070b" depthWrite={true} depthTest={true} />
+              </mesh>
+              <mesh
+                position={[0.115, expression === 'shock' ? 0.18 : 0.135, 0.335]}
+                rotation={[0, 0, expression === 'smug' ? 0.22 : expression === 'shock' ? -0.25 : -0.12]}
+              >
+                <boxGeometry args={[0.12, 0.028, 0.02]} />
+                <meshBasicMaterial color="#05070b" depthWrite={true} depthTest={true} />
+              </mesh>
+              {/* Mouth */}
+              {expression === 'smug' && (
+                <mesh position={[0.02, -0.11, 0.34]} rotation={[0, 0, 0.18]}>
+                  <boxGeometry args={[0.15, 0.028, 0.02]} />
+                  <meshBasicMaterial color="#05070b" depthWrite={true} depthTest={true} />
+                </mesh>
+              )}
+              {expression === 'shock' && (
+                <mesh position={[0, -0.12, 0.335]}>
+                  <sphereGeometry args={[0.068, 14, 14]} />
+                  <meshBasicMaterial color="#05070b" depthWrite={true} depthTest={true} />
+                </mesh>
+              )}
+              {expression === 'happy' && (
+                <mesh position={[0, -0.1, 0.34]} rotation={[0, 0, Math.PI]}>
+                  <torusGeometry args={[0.085, 0.02, 8, 16, Math.PI]} />
+                  <meshBasicMaterial color="#05070b" depthWrite={true} depthTest={true} />
+                </mesh>
+              )}
+            </>
+          )}
+
+          {/* Optional thick black glasses (Scene 3 smug explainer) */}
+          {glasses && (
+            <group position={[0, 0.04, 0.36]}>
+              <mesh position={[-0.12, 0, 0]}>
+                <torusGeometry args={[0.095, 0.022, 8, 18]} />
+                <meshStandardMaterial color="#09090b" roughness={0.3} depthWrite={true} depthTest={true} />
+              </mesh>
+              <mesh position={[0.12, 0, 0]}>
+                <torusGeometry args={[0.095, 0.022, 8, 18]} />
+                <meshStandardMaterial color="#09090b" roughness={0.3} depthWrite={true} depthTest={true} />
+              </mesh>
+              <mesh position={[0, 0.01, 0]}>
+                <boxGeometry args={[0.08, 0.025, 0.025]} />
+                <meshStandardMaterial color="#09090b" roughness={0.3} depthWrite={true} depthTest={true} />
+              </mesh>
+              {/* Side temples */}
+              <mesh position={[-0.25, 0.01, -0.12]} rotation={[0, 0.38, 0]}>
+                <boxGeometry args={[0.022, 0.022, 0.25]} />
+                <meshStandardMaterial color="#09090b" roughness={0.3} depthWrite={true} depthTest={true} />
+              </mesh>
+              <mesh position={[0.25, 0.01, -0.12]} rotation={[0, -0.38, 0]}>
+                <boxGeometry args={[0.022, 0.022, 0.25]} />
+                <meshStandardMaterial color="#09090b" roughness={0.3} depthWrite={true} depthTest={true} />
+              </mesh>
             </group>
+          )}
+        </group>
+
+        {/* Left Arm Hierarchical Pivot */}
+        <group position={[-0.31, 0.22, 0]} rotation={lShoulderRot}>
+          <OutlinedPart
+            position={[0, -0.19, 0]}
+            geometry={<capsuleGeometry args={[0.068, 0.26, 8, 12]} />}
+            color={bodyColor}
+            outlineScale={1.14}
+          />
+          <group position={[0, -0.36, 0]} rotation={lElbowRot}>
+            <OutlinedPart
+              position={[0, -0.17, 0]}
+              geometry={<capsuleGeometry args={[0.062, 0.24, 8, 12]} />}
+              color={bodyColor}
+              outlineScale={1.14}
+            />
+            {bandage && (
+              <mesh position={[0, -0.15, 0]}>
+                <cylinderGeometry args={[0.072, 0.072, 0.14, 12]} />
+                <meshStandardMaterial color="#fef3c7" roughness={0.85} depthWrite={true} depthTest={true} />
+              </mesh>
+            )}
+            <OutlinedPart
+              position={[0, -0.34, 0]}
+              geometry={<sphereGeometry args={[0.082, 12, 12]} />}
+              color={bodyColor}
+              outlineScale={1.14}
+            />
+          </group>
+        </group>
+
+        {/* Right Arm Hierarchical Pivot */}
+        <group position={[0.31, 0.22, 0]} rotation={rShoulderRot}>
+          <OutlinedPart
+            position={[0, -0.19, 0]}
+            geometry={<capsuleGeometry args={[0.068, 0.26, 8, 12]} />}
+            color={bodyColor}
+            outlineScale={1.14}
+          />
+          <group position={[0, -0.36, 0]} rotation={rElbowRot}>
+            <OutlinedPart
+              position={[0, -0.17, 0]}
+              geometry={<capsuleGeometry args={[0.062, 0.24, 8, 12]} />}
+              color={bodyColor}
+              outlineScale={1.14}
+            />
+            <OutlinedPart
+              position={[0, -0.34, 0]}
+              geometry={<sphereGeometry args={[0.082, 12, 12]} />}
+              color={bodyColor}
+              outlineScale={1.14}
+            />
+          </group>
+        </group>
+
+        {/* Left Leg Hierarchical Pivot */}
+        <group position={[-0.14, -0.34, 0]} rotation={lHipRot}>
+          <OutlinedPart
+            position={[0, -0.22, 0]}
+            geometry={<capsuleGeometry args={[0.08, 0.3, 8, 12]} />}
+            color={isBetty ? '#334155' : bodyColor}
+            outlineScale={1.12}
+          />
+          <group position={[0, -0.4, 0]} rotation={lKneeRot}>
+            <OutlinedPart
+              position={[0, -0.2, 0]}
+              geometry={<capsuleGeometry args={[0.072, 0.28, 8, 12]} />}
+              color={isBetty ? '#f4f6fa' : bodyColor}
+              outlineScale={1.12}
+            />
+            <OutlinedPart
+              position={[0, -0.39, 0.08]}
+              geometry={<boxGeometry args={[0.16, 0.1, 0.26]} />}
+              color="#0f172a"
+              outlineScale={1.12}
+            />
+          </group>
+        </group>
+
+        {/* Right Leg Hierarchical Pivot */}
+        <group position={[0.14, -0.34, 0]} rotation={rHipRot}>
+          <OutlinedPart
+            position={[0, -0.22, 0]}
+            geometry={<capsuleGeometry args={[0.08, 0.3, 8, 12]} />}
+            color={isBetty ? '#334155' : bodyColor}
+            outlineScale={1.12}
+          />
+          <group position={[0, -0.4, 0]} rotation={rKneeRot}>
+            <OutlinedPart
+              position={[0, -0.2, 0]}
+              geometry={<capsuleGeometry args={[0.072, 0.28, 8, 12]} />}
+              color={isBetty ? '#f4f6fa' : bodyColor}
+              outlineScale={1.12}
+            />
+            <OutlinedPart
+              position={[0, -0.39, 0.08]}
+              geometry={<boxGeometry args={[0.16, 0.1, 0.26]} />}
+              color="#0f172a"
+              outlineScale={1.12}
+            />
           </group>
         </group>
       </group>
@@ -282,730 +827,1448 @@ const Man: React.FC<{at: V3; yaw: number; p: Pose; s: Skin; scale?: number; hip?
   );
 };
 
-/* ============================ CHOREOGRAPHY ============================ */
-type Actor = {at: V3; yaw: number; p: Pose; hip?: number; tipZ?: number};
-const RIGHT = 1.3;
-const LEFT = -1.3;
+// ---------------------------------------------------------------------------
+// INSTANCED SPARK BURST & SPEED LINES
+// ---------------------------------------------------------------------------
 
-const hero = (f: number): Actor => {
-  if (f < 45) {
-    const x = kf(f, [0, 42], [0.95, -0.45]);
-    return {at: [x, 0, 0], yaw: LEFT, p: blend(walk(x * 4.2), pose({shL: 0.7, elL: 0.6}), ease(f, 36, 45))};
-  }
-  if (f < 108) {
-    const proud = ease(f, 94, 108);
-    return {at: [-0.4, 0, 0], yaw: mix(LEFT, 0.9, ease(f, 45, 58)), p: blend(IDLE, pose({head: 0.35, lean: -0.08, cross: 1, shL: 0.55, shR: 0.55, elL: 1.5, elR: 1.6}), proud)};
-  }
-  if (f < 180) {
-    const x = kf(f, [108, 172], [-0.4, 7.4]);
-    const w = walk(x * 3.1);
-    const p = blend(w, SIT, ease(f, 170, 180));
-    return {at: [x, 0, 0], yaw: mix(RIGHT, 0.55, ease(f, 170, 180)), p};
-  }
-  if (f < 255) return {at: [7.4, 0, 0], yaw: 0.55, p: {...SIT, head: 0.08 * Math.sin(f / 14)}};
-  if (f < 330) {
-    const notice = blend(SIT, pose({...SIT, lean: 0.35, head: 0.1}), ease(f, 255, 266));
-    const grab = pose({shL: 2.9, shR: 2.9, elL: 0.5, elR: 0.5, spread: 0.2});
-    const slam = pose({lean: 0.55, shL: 0.8, shR: 0.8, elL: 0.2, elR: 0.2, knL: 0.35, knR: 0.35, hipL: 0.25, hipR: 0.25});
-    let p = blend(notice, IDLE, ease(f, 266, 270));
-    p = blend(p, grab, ease(f, 269, 272));
-    p = blend(p, slam, ease(f, 272, 276));
-    p = blend(p, IDLE, ease(f, 286, 298));
-    if (f >= 304) p = walk(f * 0.45);
-    const x = kf(f, [304, 329], [7.4, 9.6]);
-    return {at: [x, 0, 0], yaw: mix(0.55, RIGHT, ease(f, 296, 306)), p};
-  }
-  if (f < 570) {
-    const x = kf(f, [330, 410, 490, 545, 569], [12, 19, 22, 22.5, 28]);
-    let p = walk(x * 5, 1.1);
-    let lift = 0;
-    if (f >= 424 && f <= 448) {
-      const j = Math.sin((Math.PI * (f - 424)) / 24);
-      lift = j * 1.15;
-      p = blend(p, pose({hipL: 1.2, knL: 1.7, hipR: 0.9, knR: 1.5, shL: 2, shR: 2, lean: 0.2}), j);
+interface SparkBurstProps {
+  frame: number;
+  triggerFrame: number;
+  origin: [number, number, number];
+  count?: number;
+  color?: string;
+  speed?: number;
+  seedOffset?: number;
+}
+
+const SparkBurst: React.FC<SparkBurstProps> = ({
+  frame,
+  triggerFrame,
+  origin,
+  count = 60,
+  color = '#fb923c',
+  speed = 0.24,
+  seedOffset = 0,
+}) => {
+  const meshRef = useRef<THREE.InstancedMesh | null>(null);
+  const local = frame - triggerFrame;
+
+  const particles = useMemo(() => {
+    return Array.from({ length: count }, (_, i) => {
+      const theta = seededRandom(i * 7.1 + seedOffset) * Math.PI * 2;
+      const phi = (seededRandom(i * 11.3 + seedOffset) - 0.35) * Math.PI;
+      const spd = speed * (0.45 + seededRandom(i * 17.9 + seedOffset) * 1.15);
+      return {
+        vx: Math.cos(theta) * Math.cos(phi) * spd,
+        vy: Math.sin(phi) * spd + 0.06,
+        vz: Math.sin(theta) * Math.cos(phi) * spd,
+        size: 0.05 + seededRandom(i * 23.1 + seedOffset) * 0.09,
+        life: 24 + seededRandom(i * 31.7 + seedOffset) * 32,
+      };
+    });
+  }, [count, speed, seedOffset]);
+
+  useLayoutEffect(() => {
+    const mesh = meshRef.current;
+    if (!mesh) return;
+    const dummy = new THREE.Object3D();
+    for (let i = 0; i < count; i++) {
+      const p = particles[i];
+      if (local < 0 || local > p.life) {
+        dummy.scale.set(0, 0, 0);
+        dummy.position.set(0, -100, 0);
+      } else {
+        const t = local;
+        const px = origin[0] + p.vx * t;
+        const py = origin[1] + p.vy * t - 0.008 * t * t;
+        const pz = origin[2] + p.vz * t;
+        const fade = Math.max(0, 1 - t / p.life);
+        dummy.position.set(px, py, pz);
+        dummy.lookAt(px + p.vx, py + p.vy - 0.016 * t, pz + p.vz);
+        dummy.scale.set(p.size * fade, p.size * fade, p.size * 4.5 * fade);
+      }
+      dummy.updateMatrix();
+      mesh.setMatrixAt(i, dummy.matrix);
     }
-    const duck = ease(f, 458, 466) * (1 - ease(f, 478, 486));
-    p = blend(p, pose({lean: 0.6, head: -0.2, hipL: 1.3, knL: 2, hipR: 0.9, knR: 1.8, shL: 2.2, shR: 2.3, elL: 1.6, elR: 1.6}), duck);
-    const kneel = ease(f, 496, 512) * (1 - ease(f, 538, 546));
-    const strain = f > 526 && f < 540 ? Math.sin(f * 2.4) * 0.06 : 0;
-    p = blend(p, pose({lean: 0.5 + strain, head: -0.25, hipL: 1.4, knL: 1.5, hipR: -0.1, knR: 1.6, shL: -0.3, shR: -0.2}), kneel);
-    const burst = ease(f, 538, 542) * (1 - ease(f, 548, 556));
-    p = blend(p, pose({lean: -0.15, head: 0.3, shL: 0.4, shR: 0.4, spread: 1.2}), burst);
-    return {at: [x, stairY(x) + lift, 0], yaw: RIGHT, p};
-  }
-  if (f < 748) {
-    const x = kf(f, [570, 690, 700, 722, 748], [28.2, 30.5, 30.5, 32.5, 32.5]);
-    const y = kf(f, [570, 690, 700, 722, 748], [14, 25, 25, 25.4, 27.6]);
-    const c = Math.sin(y * 4 + x * 3);
-    const p = pose({lean: 0.1, shL: 2.7 + 0.35 * c, shR: 2.7 - 0.35 * c, elL: 0.4 - 0.3 * c, elR: 0.4 + 0.3 * c, hipL: 0.55 + 0.4 * c, hipR: 0.55 - 0.4 * c, knL: 1 + 0.5 * c, knR: 1 - 0.5 * c, spread: 0.3});
-    return {at: [x, y, 0], yaw: Math.PI, p, hip: 1.05};
-  }
-  if (f < 870) {
-    const up = ease(f, 748, 762);
-    const x = kf(f, [748, 790, 810, 842], [32.5, 33.3, 33.3, 36]);
-    const z = kf(f, [748, 762, 842, 868], [0, -1.2, -1.2, -3]);
-    const moving = (f > 764 && f < 790) || (f > 810 && f < 868);
-    const vault = pose({lean: 0.6, hipL: 1.4, knL: 1.8, shL: 0.9, shR: 0.9});
-    const p = moving ? walk((x - z) * 3.6) : blend(vault, IDLE, ease(f, 756, 776));
-    const yaw = f < 762 ? mix(Math.PI, RIGHT, up) : mix(RIGHT, Math.PI, ease(f, 838, 848));
-    return {at: [x, mix(27.6, 28, up), z], yaw, p};
-  }
-  const x = kf(f, [870, 950], [60, 62.55]);
-  const sit = ease(f, 950, 966);
-  const typing = f > 972 ? Math.sin(f * 0.9) * 0.12 : 0;
-  const work = pose({...SIT, lean: 0.18, head: -0.15, shL: 0.55, shR: 0.55, elL: 1.15 + typing, elR: 1.15 - typing});
-  return {at: [x, 28, 0], yaw: RIGHT, p: blend(f < 950 ? walk(x * 3.6, 0.85) : IDLE, work, sit)};
-};
+    mesh.instanceMatrix.needsUpdate = true;
+  }, [frame, local, origin, particles, count]);
 
-const ego = (f: number): Actor & {visible: boolean; scale: number} => {
-  const base = {visible: true, scale: 1.15};
-  if (f < 108) {
-    const x = kf(f, [45, 72], [2.6, 0.55]);
-    const lift = ease(f, 70, 80) * (1 - ease(f, 92, 104));
-    const raise = pose({shL: 2.3, shR: 2.3, elL: 0.3, elR: 0.3});
-    return {...base, visible: f >= 40, at: [x, 0, 0], yaw: LEFT, p: blend(f < 72 ? walk(x * 3.6, 0.8) : IDLE, raise, lift)};
-  }
-  if (f < 255) {
-    const x = kf(f, [108, 168], [0.55, 9]);
-    const wave = f > 128 ? Math.sin(f * 0.25) * 0.3 : 0;
-    const p = f < 168 ? walk(x * 3) : pose({shR: 1.9 + wave, elR: 0.7, lean: -0.05});
-    return {...base, at: [x, 0, -0.35], yaw: f < 168 ? RIGHT : -0.8, p};
-  }
-  if (f < 330) {
-    const block = ease(f, 256, 268);
-    const recoil = ease(f, 275, 284);
-    const x = mix(mix(9, 8.55, block), 9.35, recoil);
-    const open = pose({shL: 1.4, shR: 1.4, spread: 1.2});
-    const back = pose({lean: -0.45, shL: 2, shR: 1.7, spread: 0.6, hipR: 0.5, knR: 0.6});
-    return {...base, at: [x, 0, -0.6], yaw: -0.8, p: blend(open, back, recoil)};
-  }
-  if (f < 570) {
-    const h = hero(f);
-    const leap = Math.sin(Math.PI * kf(f, [410, 428], [0, 1]));
-    const x = h.at[0] + 1.85;
-    const throwing = Math.max(0, Math.sin((f - 414) * 0.18));
-    const p = f < 408 ? walk(x * 5) : pose({lean: 0.15, shR: f < 490 ? 1 + 1.8 * throwing : 1.5, shL: f < 490 ? 0.4 : 1.5, elL: 0.3, elR: 0.3, hipL: 0.3, hipR: -0.3, knL: 0.3});
-    return {...base, at: [x, stairY(x) + leap * 1.2, -0.1], yaw: LEFT, p};
-  }
-  if (f < 690) return {...base, visible: false, at: [31, 27, 0], yaw: LEFT, p: IDLE};
-  const swell = ease(f, 692, 712);
-  const flick = f > 765 ? seeded(f) > ease(f, 765, 786) : true;
-  return {
-    visible: flick && f < 788,
-    scale: mix(1.15, 1.5, swell),
-    at: [30.9, 27, 0.1],
-    yaw: f < 732 ? -0.7 : 0.6,
-    p: pose({shL: 1.3, shR: 1.3, spread: 1.1, head: f > 760 ? -0.4 : 0.15, lean: f > 760 ? 0.3 : 0}),
-  };
-};
-
-/* ============================ CAMERA ============================ */
-const camera = (f: number): {pos: V3; look: V3} => {
-  if (f < 330) {
-    const i = [0, 75, 95, 120, 180, 255, 265, 282, 302, 330];
-    const k = (o: number[]) => kf(f, i, o);
-    let pos: V3 = [k([0, 0, -0.15, 0, 9.9, 10, 7.9, 8, 10.6, 12.2]), k([1.9, 1.9, 2.1, 1.9, 2.1, 2.1, 1.7, 1.8, 2.2, 2.3]), k([9.3, 9.3, 8, 9.1, 9.2, 9, 6.4, 7, 9, 10.5])];
-    let look: V3 = [k([0, 0, -0.2, 0, 8.1, 8.2, 7.6, 7.9, 10.8, 12.8]), k([1.5, 1.5, 1.8, 1.5, 1.45, 1.45, 1.1, 1.2, 1.5, 1.5]), 0];
-    if (f >= 270 && f < 285) {
-      const a = 0.2 * (1 - (f - 270) / 15);
-      pos = [pos[0] + a * Math.sin(f * 7.3), pos[1] + a * Math.cos(f * 9.1), pos[2]];
-      look = [look[0] + a * Math.sin(f * 5.7), look[1], look[2]];
-    }
-    return {pos, look};
-  }
-  const h = hero(f);
-  const [x, y] = h.at;
-  if (f < 870) {
-    const stairs = {look: [x + 0.8, stairY(x) + 1.5, 0] as V3, pos: [x - 0.4, stairY(x) + 2.3, 10.5] as V3};
-    const climb = {look: [x + 0.3, y + 1.4, 0] as V3, pos: [x + 0.3, y + 0.9, 10] as V3};
-    const top = {look: [31.7, 27.9, 0] as V3, pos: [27.8, 29.6, 9.2] as V3};
-    const door = {look: [x, 29.3, h.at[2]] as V3, pos: [x - 1.2, 30, h.at[2] + 8.6] as V3};
-    let c = {look: mix3(stairs.look, climb.look, ease(f, 562, 598)), pos: mix3(stairs.pos, climb.pos, ease(f, 562, 598))};
-    c = {look: mix3(c.look, top.look, ease(f, 672, 705)), pos: mix3(c.pos, top.pos, ease(f, 672, 705))};
-    c = {look: mix3(c.look, door.look, ease(f, 778, 815)), pos: mix3(c.pos, door.pos, ease(f, 778, 815))};
-    const hit = [436, 471, 540].find((s) => f >= s && f < s + 12);
-    if (hit !== undefined) {
-      const a = 0.16 * (1 - (f - hit) / 12);
-      c.pos = [c.pos[0] + a * Math.sin(f * 8), c.pos[1] + a * Math.cos(f * 11), c.pos[2]];
-    }
-    return c;
-  }
-  const wide = ease(f, 930, 1050);
-  return {
-    look: mix3([x + 0.35, 29.3, 0], [62.9, 29.7, 0], wide),
-    pos: mix3([x + 0.35, 29.8, 8.4], [62.9, 32, 18], wide),
-  };
-};
-
-const CameraRig: React.FC<{frame: number}> = ({frame}) => {
-  const cam = useThree((s) => s.camera);
-  const {pos, look} = camera(frame);
-  cam.position.set(...pos);
-  cam.lookAt(...look);
-  cam.updateMatrixWorld();
-  return null;
-};
-
-/* ============================ PARTICLES ============================ */
-const Particles: React.FC<{
-  count: number;
-  geo: () => THREE.BufferGeometry;
-  colors: string[];
-  opacity?: number;
-  set: (i: number, o: THREE.Object3D) => void;
-}> = ({count, geo, colors, opacity = 1, set}) => {
-  const mesh = useMemo(() => {
-    const m = new THREE.InstancedMesh(geo(), new THREE.MeshBasicMaterial({transparent: true, toneMapped: false, depthWrite: false}), count);
-    const c = new THREE.Color();
-    for (let i = 0; i < count; i++) m.setColorAt(i, c.set(colors[i % colors.length]));
-    m.frustumCulled = false;
-    return m;
-  }, []);
-  const o = new THREE.Object3D();
-  for (let i = 0; i < count; i++) {
-    o.position.set(0, 0, 0);
-    o.rotation.set(0, 0, 0);
-    o.scale.set(1, 1, 1);
-    set(i, o);
-    o.updateMatrix();
-    mesh.setMatrixAt(i, o.matrix);
-  }
-  mesh.instanceMatrix.needsUpdate = true;
-  (mesh.material as THREE.MeshBasicMaterial).opacity = opacity;
-  return <primitive object={mesh} />;
-};
-
-/* ============================ WORLD PIECES ============================ */
-const Box: React.FC<{p: V3; s: V3; c: string; r?: V3; e?: string; ei?: number; o?: number; shadow?: boolean}> = ({p, s, c, r = [0, 0, 0], e = '#000000', ei = 0, o = 1, shadow = true}) => (
-  <mesh position={p} rotation={r} castShadow={shadow && o === 1} receiveShadow>
-    <boxGeometry args={s} />
-    <meshStandardMaterial color={c} roughness={0.75} metalness={0.15} emissive={e} emissiveIntensity={ei} transparent={o < 1} opacity={o} depthWrite={o === 1} depthTest />
-  </mesh>
-);
-
-const Glow: React.FC<{p: V3; s: V3; c: string; o?: number; r?: V3}> = ({p, s, c, o = 1, r = [0, 0, 0]}) => (
-  <mesh position={p} rotation={r}>
-    <boxGeometry args={s} />
-    <meshBasicMaterial color={c} toneMapped={false} transparent={o < 1} opacity={o} depthWrite={o === 1} depthTest />
-  </mesh>
-);
-
-const Crown: React.FC<{p: V3; tilt: number}> = ({p, tilt}) => {
-  const gold = <meshStandardMaterial color="#FFD166" emissive="#FFB703" emissiveIntensity={1.4} metalness={0.6} roughness={0.3} depthWrite depthTest />;
   return (
-    <group position={p} rotation={[0.25, 0, tilt]}>
-      <mesh>
-        <cylinderGeometry args={[0.2, 0.2, 0.1, 24, 1, true]} />
-        <meshStandardMaterial color="#FFD166" emissive="#FFB703" emissiveIntensity={1.4} side={THREE.DoubleSide} depthWrite depthTest />
-      </mesh>
-      {[0, 1, 2, 3, 4, 5].map((i) => (
-        <mesh key={i} position={[Math.cos((i * Math.PI) / 3) * 0.19, 0.13, Math.sin((i * Math.PI) / 3) * 0.19]}>
-          <coneGeometry args={[0.055, 0.18, 8]} />
-          {gold}
-        </mesh>
-      ))}
-    </group>
+    <instancedMesh ref={meshRef} args={[undefined, undefined, count]} frustumCulled={false}>
+      <boxGeometry args={[1, 1, 1]} />
+      <meshBasicMaterial color={color} depthWrite={true} depthTest={true} />
+    </instancedMesh>
   );
 };
 
-const RoomScene: React.FC<{f: number}> = ({f}) => {
-  const glassGone = f >= 278;
-  const holo = (i: number) => ease(f, 134 + i * 12, 146 + i * 12);
-  const mirror = ease(f, 190, 208);
-  const dust = f > 150;
+interface SpeedLinesProps {
+  frame: number;
+  count?: number;
+  radiusX?: number;
+  radiusZ?: number;
+  heightSpan?: number;
+  speed?: number;
+  color?: string;
+}
+
+const SpeedLines: React.FC<SpeedLinesProps> = ({
+  frame,
+  count = 54,
+  radiusX = 2.6,
+  radiusZ = 1.6,
+  heightSpan = 12,
+  speed = 0.85,
+  color = '#bae6fd',
+}) => {
+  const meshRef = useRef<THREE.InstancedMesh | null>(null);
+
+  const lines = useMemo(() => {
+    return Array.from({ length: count }, (_, i) => ({
+      x: (seededRandom(i * 13.3 + 5) - 0.5) * 2 * radiusX,
+      y0: seededRandom(i * 19.7 + 9) * heightSpan,
+      z: -0.6 + seededRandom(i * 29.1 + 3) * radiusZ,
+      len: 0.9 + seededRandom(i * 37.9 + 1) * 1.4,
+      spd: speed * (0.7 + seededRandom(i * 41.3 + 2) * 0.7),
+      thick: 0.018 + seededRandom(i * 53.7 + 4) * 0.025,
+    }));
+  }, [count, radiusX, radiusZ, heightSpan, speed]);
+
+  useLayoutEffect(() => {
+    const mesh = meshRef.current;
+    if (!mesh) return;
+    const dummy = new THREE.Object3D();
+    for (let i = 0; i < count; i++) {
+      const l = lines[i];
+      const y = ((l.y0 + frame * l.spd) % heightSpan) - heightSpan * 0.5;
+      dummy.position.set(l.x, y, l.z);
+      dummy.scale.set(l.thick, l.len, l.thick);
+      dummy.rotation.set(0, 0, 0);
+      dummy.updateMatrix();
+      mesh.setMatrixAt(i, dummy.matrix);
+    }
+    mesh.instanceMatrix.needsUpdate = true;
+  }, [frame, lines, count, heightSpan]);
+
   return (
-    <group>
-      {/* floor, walls, ceiling beam */}
-      <Box p={[3.5, -0.25, -0.5]} s={[16, 0.5, 5]} c="#181C26" />
-      <Box p={[2.1, 3, -2]} s={[12.2, 6, 0.2]} c="#181C26" />
-      <Box p={[10.9, 3, -2]} s={[0.8, 6, 0.2]} c="#181C26" />
-      <Box p={[9.35, 4.9, -2]} s={[2.3, 2.2, 0.2]} c="#181C26" />
-      <Box p={[3.5, 5.1, -1.2]} s={[16, 0.25, 2]} c="#232838" />
-      {[-2.8, 4.4].map((x) => (
-        <Box key={x} p={[x, 2.5, -1.75]} s={[0.22, 5, 0.3]} c="#232838" />
+    <instancedMesh ref={meshRef} args={[undefined, undefined, count]} frustumCulled={false}>
+      <boxGeometry args={[1, 1, 1]} />
+      <meshBasicMaterial color={color} transparent opacity={0.62} depthWrite={false} depthTest={true} />
+    </instancedMesh>
+  );
+};
+
+// ---------------------------------------------------------------------------
+// SCENE 1 [0–228]: BOMBER IMPACT & SEVERED STEEL CABLES
+// ---------------------------------------------------------------------------
+
+const Scene1BomberImpact: React.FC<{ frame: number }> = ({ frame }) => {
+  const steelTex = useMemo(() => makeSteelWallTexture(), []);
+  const cableTex = useMemo(() => makeCableTexture(), []);
+
+  // Impact at frame 43, cables snap at frame 138
+  const planeX = clampLerp(frame, [0, 32, 43, 62], [-9.5, -5.2, -0.35, 0.25]);
+  const planeY = clampLerp(frame, [0, 43, 65], [4.15, 3.65, 3.45]);
+  const planeTilt = clampLerp(frame, [0, 43, 60], [-0.08, -0.14, -0.32]);
+
+  const fireballScale = frame < 42
+    ? 0
+    : clampLerp(frame, [42, 47, 74], [0.2, 2.3, 0.01]);
+  const fireballOpacity = clampLerp(frame, [42, 46, 74], [0, 0.92, 0]);
+
+  const cablesSnapped = frame >= 138;
+  const snapDrop = frame < 138 ? 0 : Math.pow((frame - 138) / 28, 2) * 0.55;
+  const elevatorY = -0.35 - (frame < 138 ? 0 : Math.pow((frame - 138) / 38, 2.15) * 3.8);
+  const whipAngle = frame < 138 ? 0 : clampLerp(frame, [138, 152, 185], [0, 0.45, 0.18]);
+
+  const s1 = shakeOffset(frame, 43, 30, 0.38);
+  const s2 = shakeOffset(frame, 138, 26, 0.32);
+
+  const camEye: [number, number, number] = [
+    clampLerp(frame, [0, 43, 130, 228], [1.1, 0.65, 0.25, 0.5]) + s1[0] + s2[0],
+    clampLerp(frame, [0, 43, 130, 228], [1.7, 2.85, 1.55, 0.25]) + s1[1] + s2[1],
+    clampLerp(frame, [0, 43, 130, 228], [8.8, 9.2, 7.6, 8.6]) + s1[2] + s2[2],
+  ];
+  const camTarget: [number, number, number] = [
+    s1[0] * 0.3,
+    clampLerp(frame, [0, 43, 130, 228], [1.5, 2.8, 1.3, -0.5]),
+    0,
+  ];
+  const worldXform = computeWorldTransform(camEye, camTarget);
+
+  const cableXs = [-0.72, -0.24, 0.24, 0.72];
+
+  return (
+    <group position={worldXform.position} quaternion={worldXform.quaternion}>
+      {/* Lighting */}
+      <ambientLight intensity={0.48} color="#cbd5e1" />
+      <directionalLight position={[5, 8, 7]} intensity={1.3} color="#e2e8f0" castShadow />
+      <pointLight position={[-2.5, 3.6, 2.2]} intensity={frame >= 42 && frame < 95 ? 8 : 1.5} color="#fb923c" distance={14} />
+      <pointLight position={[2.8, 1.5, 4.0]} intensity={2.2} color="#38bdf8" distance={12} />
+
+      {/* Back & Side Steel Elevator Shaft Walls */}
+      <mesh position={[0, 1.5, -2.1]} receiveShadow>
+        <boxGeometry args={[6.2, 16, 0.4]} />
+        <meshStandardMaterial map={steelTex} color="#334155" roughness={0.78} metalness={0.5} depthWrite={true} depthTest={true} />
+      </mesh>
+      <mesh position={[-2.6, 1.5, -0.3]} receiveShadow>
+        <boxGeometry args={[0.45, 16, 4.0]} />
+        <meshStandardMaterial map={steelTex} color="#1e293b" roughness={0.75} metalness={0.55} depthWrite={true} depthTest={true} />
+      </mesh>
+      <mesh position={[2.6, 1.5, -0.3]} receiveShadow>
+        <boxGeometry args={[0.45, 16, 4.0]} />
+        <meshStandardMaterial map={steelTex} color="#1e293b" roughness={0.75} metalness={0.55} depthWrite={true} depthTest={true} />
+      </mesh>
+
+      {/* Horizontal steel I-beams */}
+      {[-2.5, 0.5, 3.5, 6.2].map((by) => (
+        <mesh key={by} position={[0, by, -1.8]} castShadow>
+          <boxGeometry args={[5.2, 0.24, 0.26]} />
+          <meshStandardMaterial color="#475569" metalness={0.72} roughness={0.4} depthWrite={true} depthTest={true} />
+        </mesh>
       ))}
-      {/* hanging lamps */}
-      {[0, 7.6].map((x) => (
-        <group key={x}>
-          <Box p={[x, 4.5, -1]} s={[0.02, 1, 0.02]} c="#0D0F14" />
-          <Glow p={[x, 3.95, -1]} s={[0.34, 0.12, 0.34]} c="#FFE3B0" />
-          <pointLight position={[x, 3.6, -0.6]} color="#FFCF8A" intensity={9} distance={7} />
-        </group>
-      ))}
-      {/* workbench with blueprint tools */}
-      <group position={[-1.3, 0, -0.45]}>
-        <Box p={[0, 1.02, 0]} s={[1.15, 0.1, 0.8]} c="#7A5233" />
-        {[-0.48, 0.48].map((x) => (
-          <Box key={x} p={[x, 0.485, 0]} s={[0.1, 0.97, 0.7]} c="#5C3D27" />
-        ))}
-        <Glow p={[-0.12, 1.085, 0.05]} s={[0.6, 0.015, 0.45]} c="#2A7BFF" />
-        <Box p={[0.32, 1.11, 0.1]} s={[0.3, 0.06, 0.07]} c="#6FE7FF" e="#6FE7FF" ei={1.2} r={[0, 0.5, 0]} />
-        <Box p={[0.3, 1.19, -0.22]} s={[0.14, 0.22, 0.14]} c="#6FE7FF" e="#3BC9FF" ei={1} />
-        <pointLight position={[0, 1.6, 0.3]} color="#4FB6FF" intensity={3} distance={2.5} />
+
+      {/* Stylized 3D Bomber Silhouette Crashing into Upper Shaft Wall */}
+      <group position={[planeX, planeY, -0.45]} rotation={[0.1, 0.12, planeTilt]}>
+        {/* Fuselage */}
+        <OutlinedPart
+          rotation={[0, 0, Math.PI / 2]}
+          geometry={<capsuleGeometry args={[0.38, 2.2, 10, 16]} />}
+          color="#3f4c3d"
+          outlineScale={1.06}
+          metalness={0.55}
+          roughness={0.45}
+        />
+        {/* Nose cone */}
+        <mesh position={[1.4, -0.02, 0]} rotation={[0, 0, -Math.PI / 2]}>
+          <coneGeometry args={[0.34, 0.55, 12]} />
+          <meshStandardMaterial color="#4b5563" metalness={0.65} roughness={0.35} depthWrite={true} depthTest={true} />
+        </mesh>
+        {/* Main Wings */}
+        <OutlinedPart
+          position={[0.15, 0.05, 0]}
+          geometry={<boxGeometry args={[0.92, 0.12, 4.2]} />}
+          color="#364234"
+          outlineScale={1.05}
+          metalness={0.45}
+        />
+        {/* Twin engines */}
+        <mesh position={[0.55, -0.06, 0.95]} rotation={[0, 0, Math.PI / 2]}>
+          <cylinderGeometry args={[0.2, 0.22, 0.65, 12]} />
+          <meshStandardMaterial color="#1f2937" metalness={0.7} roughness={0.35} depthWrite={true} depthTest={true} />
+        </mesh>
+        <mesh position={[0.55, -0.06, -0.95]} rotation={[0, 0, Math.PI / 2]}>
+          <cylinderGeometry args={[0.2, 0.22, 0.65, 12]} />
+          <meshStandardMaterial color="#1f2937" metalness={0.7} roughness={0.35} depthWrite={true} depthTest={true} />
+        </mesh>
+        {/* Tail fin */}
+        <OutlinedPart
+          position={[-1.15, 0.42, 0]}
+          geometry={<boxGeometry args={[0.62, 0.72, 0.1]} />}
+          color="#2f3a2d"
+          outlineScale={1.06}
+        />
       </group>
-      {dust && (
-        <Particles count={40} geo={() => new THREE.SphereGeometry(0.014, 6, 6)} colors={['#B9BFD4']} opacity={0.6} set={(i, o) => {
-          o.position.set(-2 + seeded(i) * 1.5, 1.1 + ((((seeded(i + 9) * 2.5 - (f * (0.004 + seeded(i + 2) * 0.004))) % 2.5) + 2.5) % 2.5), -0.3 + seeded(i + 5) * 0.5);
-        }} />
-      )}
-      {/* ALREADY THE BEST pedestal */}
-      {f >= 90 && f < 135 && (
-        <group position={[0.15, 0, -0.9]} scale={[1, ease(f, 90, 100), 1]}>
-          <Box p={[0, 0.3, 0]} s={[0.55, 0.6, 0.45]} c="#232838" />
-          <Glow p={[0, 0.62, 0]} s={[0.62, 0.05, 0.52]} c="#FF4FD8" />
-          <Glow p={[0, 1.9, 0]} s={[0.03, 2.55, 0.03]} c="#FF4FD8" o={0.5} />
-          <Box p={[0, 3.4, 0]} s={[2.3, 0.55, 0.08]} c="#2A1030" e="#FF4FD8" ei={0.35} />
-          <Glow p={[0, 3.7, 0.05]} s={[2.36, 0.04, 0.02]} c="#FF4FD8" />
-          <Glow p={[0, 3.1, 0.05]} s={[2.36, 0.04, 0.02]} c="#FF4FD8" />
-        </group>
-      )}
-      {/* velvet throne */}
-      {f >= 140 && (
-        <group position={[7.33, 0, -0.1]} scale={ease(f, 140, 158)}>
-          <Box p={[0, 0.5, -0.12]} s={[0.9, 0.16, 0.75]} c="#9B1D30" />
-          <Box p={[0, 1.25, -0.52]} s={[0.95, 1.55, 0.18]} c="#9B1D30" />
-          {[-0.5, 0.5].map((x) => (
-            <group key={x}>
-              <Box p={[x, 0.72, -0.15]} s={[0.14, 0.3, 0.72]} c="#7C1526" />
-              <Box p={[x * 0.85, 0.21, 0.1]} s={[0.09, 0.42, 0.09]} c="#C9A227" />
-              <Box p={[x * 0.85, 2.1, -0.52]} s={[0.14, 0.14, 0.14]} c="#C9A227" e="#C9A227" ei={0.6} />
-            </group>
-          ))}
-        </group>
-      )}
-      {/* holographic screens */}
-      {!glassGone && [[6.65, 3.0], [8.0, 3.55], [9.2, 2.85]].map(([x, y], i) => holo(i) > 0 && (
-        <group key={x} position={[x, y + Math.sin(f / 16 + i) * 0.05, -0.9]} scale={holo(i)}>
-          <Glow p={[0, 0, 0]} s={[1.05, 0.58, 0.02]} c="#1FD8FF" o={0.2} />
-          <Glow p={[0, 0.3, 0.01]} s={[1.08, 0.03, 0.02]} c="#54E8FF" />
-          <Glow p={[0, -0.3, 0.01]} s={[1.08, 0.03, 0.02]} c="#54E8FF" />
-        </group>
-      ))}
-      {/* mirror with golden cape */}
-      {!glassGone && mirror > 0 && (
-        <group position={[6.55, 0, -1.3]} scale={[1, mirror, 1]}>
-          <Box p={[0, 1.6, 0]} s={[1.25, 2.9, 0.08]} c="#C9A227" e="#C9A227" ei={0.35} />
-          <Box p={[0, 1.6, 0.05]} s={[1.1, 2.75, 0.02]} c="#27344F" e="#27344F" ei={0.6} />
-          <mesh position={[0, 1.15, 0.09]}>
-            <coneGeometry args={[0.48, 1.6, 3, 1]} />
-            <meshBasicMaterial color="#FFD166" toneMapped={false} transparent opacity={0.65} depthWrite={false} />
+
+      {/* Orange emissive impact hole & fireball */}
+      {frame >= 42 && (
+        <group position={[-1.4, 3.65, -0.35]}>
+          <mesh scale={[fireballScale, fireballScale * 0.85, fireballScale * 0.85]}>
+            <sphereGeometry args={[0.72, 16, 14]} />
+            <meshBasicMaterial
+              color="#fb923c"
+              transparent
+              opacity={fireballOpacity}
+              depthWrite={false}
+              depthTest={true}
+            />
           </mesh>
-          <mesh position={[0, 2.18, 0.1]}>
-            <circleGeometry args={[0.17, 20]} />
-            <meshBasicMaterial color="#FFF1C4" toneMapped={false} />
+          <mesh scale={[fireballScale * 0.58, fireballScale * 0.58, fireballScale * 0.58]}>
+            <sphereGeometry args={[0.56, 14, 12]} />
+            <meshBasicMaterial
+              color="#fef08a"
+              transparent
+              opacity={fireballOpacity}
+              depthWrite={false}
+              depthTest={true}
+            />
+          </mesh>
+          {/* Glowing debris crack ring on wall */}
+          <mesh position={[-1.02, 0, 0]} rotation={[0, Math.PI / 2, 0]}>
+            <circleGeometry args={[1.05, 16]} />
+            <meshBasicMaterial color="#0b0f19" depthWrite={true} depthTest={true} />
+          </mesh>
+          <mesh position={[-0.99, 0, 0]} rotation={[0, Math.PI / 2, 0]}>
+            <ringGeometry args={[0.88, 1.15, 16]} />
+            <meshBasicMaterial
+              color="#f97316"
+              transparent
+              opacity={clampLerp(frame, [42, 60, 140], [0.95, 0.7, 0.25])}
+              depthWrite={false}
+              depthTest={true}
+            />
           </mesh>
         </group>
       )}
-      {/* glass exit wall */}
-      {!glassGone && (
-        <group position={[9.35, 1.9, -1.9]}>
-          <Box p={[0, 0, 0]} s={[2.3, 3.8, 0.04]} c="#9FDcff" o={f < 255 ? 0.55 : kf(f, [255, 268], [0.55, 0.12])} />
-          {[-1.15, -0.35, 0.45, 1.15].map((x) => (
-            <Glow key={x} p={[x, 0, 0.04]} s={[0.035, 3.8, 0.02]} c="#3A8FB7" />
-          ))}
-          <Glow p={[0, 1.9, 0.04]} s={[2.34, 0.04, 0.02]} c="#6FE7FF" />
-        </group>
-      )}
-      {/* climbers on the mountain outside */}
-      {f >= 120 && (
-        <group>
-          {Array.from({length: 22}, (_, i) => (
-            <Box key={i} p={[7.4 + i * 0.27, -0.6 + i * 0.22, -4.6]} s={[0.29, 0.14, 0.9]} c="#2A3145" shadow={false} />
-          ))}
-          {Array.from({length: 14}, (_, i) => {
-            const u = (seeded(i) * 5 + f * 0.012) % 5;
-            const x = 7.4 + u;
-            return <Man key={i} at={[x, -0.53 + (u / 0.27) * 0.22, -4.4 - (i % 3) * 0.2]} yaw={RIGHT} p={walk(f * 0.22 + i * 1.7)} s={CROWD} scale={0.45} />;
-          })}
-          <Glow p={[12.4, 4.4, -5]} s={[0.5, 0.5, 0.1]} c="#FFF3D0" />
-        </group>
-      )}
-      {/* shatter burst */}
-      {f >= 277 && f < 345 && (
-        <Particles count={110} geo={() => new THREE.TetrahedronGeometry(0.09)} colors={['#FFD166', '#54E8FF', '#FFE9A8']} opacity={kf(f, [320, 344], [1, 0])} set={(i, o) => {
-          const t = f < 283 ? 0.035 : (f - 282) / 30;
-          const src: V3[] = [[7.95, 0.15, 0.2], [6.55, 1.7, -1.2], [8, 3.4, -0.9], [9.35, 2, -1.8]];
-          const s = src[i % 4];
-          const x = s[0] + (seeded(i) - 0.5) * 0.7 + (seeded(i + 1) - 0.4) * 5 * t;
-          const y = s[1] + (seeded(i + 2) - 0.5) * 0.8 + (1 + seeded(i + 3) * 4) * t - 5 * t * t;
-          const z = s[2] + seeded(i + 4) * 2.4 * t;
-          o.position.set(x, Math.max(0.05, y), z);
-          const spin = y > 0.05 ? t : 0.4;
-          o.rotation.set(spin * 9 * seeded(i + 5), spin * 7, i);
-          o.scale.setScalar(0.5 + seeded(i + 6) * 1.1);
-        }} />
-      )}
-    </group>
-  );
-};
 
-const Bolt: React.FC<{x: number; y: number; seed: number}> = ({x, y, seed}) => {
-  let px = x;
-  return (
-    <group>
-      {Array.from({length: 7}, (_, i) => {
-        const nx = px + (seeded(seed + i) - 0.5) * 1.3;
-        const dx = nx - px;
-        const cx = (px + nx) / 2;
-        px = nx;
-        return <Glow key={i} p={[cx, y - i * 0.8, -7]} s={[0.07, Math.hypot(dx, 0.8), 0.05]} c="#DDE8FF" r={[0, 0, Math.atan2(dx, 0.8)]} />;
-      })}
-    </group>
-  );
-};
-
-const FLASHES = [420, 504, 584, 692, 726, 750];
-const flashAt = (f: number) => FLASHES.find((s) => f >= s && f < s + 7 && f !== s + 3);
-
-const Boulder: React.FC<{f: number; hit: number; duck: boolean}> = ({f, hit, duck}) => {
-  if (f < hit - 14 || f > hit + 22) return null;
-  const x = hero(hit).at[0] + (hit - f) * 0.14;
-  const hop = duck ? 1.75 * Math.exp(-(((f - hit) / 9) ** 2)) : 0;
-  const y = stairY(x) + 0.44 + hop;
-  return (
-    <group position={[x, y, 0.05]}>
-      <mesh rotation={[0, 0, f * 0.3]} castShadow>
-        <dodecahedronGeometry args={[0.42, 0]} />
-        <meshStandardMaterial color="#2B2F3A" roughness={0.9} flatShading emissive="#5A0014" emissiveIntensity={0.5} depthWrite depthTest />
-      </mesh>
-    </group>
-  );
-};
-
-const Chain: React.FC<{a: V3; b: V3; reach: number; sag: number}> = ({a, b, reach, sag}) => (
-  <group>
-    {Array.from({length: 18}, (_, i) => {
-      const u = (i / 17) * reach;
-      const p = mix3(a, b, u);
-      return (
-        <mesh key={i} position={[p[0], p[1] - Math.sin(Math.PI * (i / 17)) * sag, p[2]]} rotation={[i % 2 ? Math.PI / 2 : 0, 0, Math.atan2(b[1] - a[1], b[0] - a[0])]}>
-          <torusGeometry args={[0.07, 0.022, 8, 14]} />
-          <meshBasicMaterial color="#FF003C" toneMapped={false} />
-        </mesh>
-      );
-    })}
-  </group>
-);
-
-const StormScene: React.FC<{f: number}> = ({f}) => {
-  const h = hero(f);
-  const e = ego(f);
-  const [cx, cy] = camera(f).look;
-  const flash = flashAt(f);
-  const torso: V3 = [h.at[0] + 0.1, h.at[1] + 1.2, 0.18];
-  return (
-    <group>
-      {/* staircase with footstep pulses */}
-      {Array.from({length: 32}, (_, i) => {
-        const x = 12.25 + i * 0.5;
-        const top = (i + 0.5) * 0.4375;
-        const near = f < 570 && Math.abs(h.at[0] - x) < 0.35 && h.at[1] - top < 0.3;
+      {/* Braided Steel Cables */}
+      {cableXs.map((cx, i) => {
+        if (!cablesSnapped) {
+          return (
+            <mesh key={cx} position={[cx, 3.85, -0.15]} castShadow>
+              <cylinderGeometry args={[0.068, 0.068, 7.6, 12]} />
+              <meshStandardMaterial
+                map={cableTex}
+                metalness={0.85}
+                roughness={0.32}
+                depthWrite={true}
+                depthTest={true}
+              />
+            </mesh>
+          );
+        }
+        const dir = i % 2 === 0 ? 1 : -1;
         return (
-          <group key={i}>
-            <Box p={[x, top - 0.6, -0.4]} s={[0.5, 1.2, 1.9]} c="#1C212E" />
-            <Glow p={[x, top - 0.012, 0.56]} s={[0.46, 0.025, 0.025]} c={near ? '#FFE6A8' : '#343C52'} />
-            {near && <pointLight position={[x, top + 0.2, 0.6]} color="#FFD98A" intensity={2.5} distance={1.8} />}
+          <group key={cx}>
+            {/* Upper whipping stub */}
+            <group position={[cx, 7.6, -0.15]} rotation={[0, 0, whipAngle * dir]}>
+              <mesh position={[0, -2.5, 0]}>
+                <cylinderGeometry args={[0.068, 0.068, 5.0, 12]} />
+                <meshStandardMaterial
+                  map={cableTex}
+                  metalness={0.85}
+                  roughness={0.32}
+                  depthWrite={true}
+                  depthTest={true}
+                />
+              </mesh>
+            </group>
+            {/* Lower falling recoiled stub */}
+            <group position={[cx, elevatorY + 1.55 - snapDrop * 0.2, -0.15]} rotation={[0.08 * dir, 0, -whipAngle * 0.85 * dir]}>
+              <mesh position={[0, 0.75, 0]}>
+                <cylinderGeometry args={[0.068, 0.068, 1.55, 12]} />
+                <meshStandardMaterial
+                  map={cableTex}
+                  metalness={0.85}
+                  roughness={0.32}
+                  depthWrite={true}
+                  depthTest={true}
+                />
+              </mesh>
+              {/* Glowing white-hot severed tip */}
+              <mesh position={[0, 1.55, 0]}>
+                <sphereGeometry args={[0.095, 10, 10]} />
+                <meshBasicMaterial color="#fde047" depthWrite={true} depthTest={true} />
+              </mesh>
+            </group>
           </group>
         );
       })}
-      <Box p={[10.5, -0.6, -0.4]} s={[3, 1.2, 1.9]} c="#1C212E" />
-      {/* cliff, handholds and summit */}
-      <Box p={[38, 20.6, -2.05]} s={[20, 14.8, 3]} c="#181C26" />
-      {Array.from({length: 24}, (_, i) => {
-        const y = 15.6 + i * 0.5;
-        const x = kf(y, [15.6, 27.2], [28.3, 30.8]) + (i % 2 ? 0.38 : -0.38);
-        return <Box key={i} p={[x, y, -0.45]} s={[0.36, 0.09, 0.22]} c="#56607C" e="#8FA8FF" ei={Math.abs(y - h.at[1] - 2) < 1.2 ? 0.9 : 0.15} />;
-      })}
-      {[0, 1, 2, 3, 4].map((i) => (
-        <Box key={i} p={[32.55 + (i % 2 ? 0.3 : -0.3), 26.2 + i * 0.45, -0.45]} s={[0.4, 0.1, 0.22]} c="#8A7A52" e="#FFD98A" ei={f > 700 ? 1.1 : 0.1} />
-      ))}
-      <Box p={[30.75, 26.9, -0.1]} s={[1.5, 0.2, 0.9]} c="#2A3145" />
-      <Box p={[38, 27.97, -1.55]} s={[12, 0.06, 2.1]} c="#30384E" />
-      {/* FEAR boulders */}
-      <Boulder f={f} hit={436} duck={false} />
-      <Boulder f={f} hit={471} duck />
-      {/* EGO aura spikes */}
-      {e.visible && ((f >= 410 && f < 570) || f >= 692) && (
-        <group position={[e.at[0], e.at[1] + 1.35 * (e.scale / 1.15), e.at[2] - 0.3]} scale={e.scale / 1.15}>
-          {Array.from({length: 13}, (_, i) => {
-            const a = (i / 13) * Math.PI * 2;
-            const len = 0.45 + 0.3 * seeded(i + Math.floor(f / 3));
+
+      {/* Elevator Car Top & Frame */}
+      <group position={[0, elevatorY, -0.15]}>
+        <OutlinedPart
+          position={[0, 0, 0]}
+          geometry={<boxGeometry args={[2.5, 2.7, 2.1]} />}
+          color="#374151"
+          outlineScale={1.03}
+          metalness={0.62}
+          roughness={0.4}
+        />
+        {/* Brass roof crossbar & shackles */}
+        <mesh position={[0, 1.44, 0]}>
+          <boxGeometry args={[2.3, 0.2, 0.52]} />
+          <meshStandardMaterial color="#b45309" metalness={0.78} roughness={0.3} depthWrite={true} depthTest={true} />
+        </mesh>
+        {cableXs.map((cx) => (
+          <mesh key={cx} position={[cx, 1.58, 0]}>
+            <cylinderGeometry args={[0.11, 0.13, 0.24, 12]} />
+            <meshStandardMaterial color="#94a3b8" metalness={0.85} roughness={0.25} depthWrite={true} depthTest={true} />
+          </mesh>
+        ))}
+        {/* Amber front window glow */}
+        <mesh position={[0, 0.25, 1.07]}>
+          <boxGeometry args={[1.6, 1.25, 0.04]} />
+          <meshStandardMaterial
+            color="#f59e0b"
+            emissive="#f59e0b"
+            emissiveIntensity={0.65}
+            roughness={0.2}
+            depthWrite={true}
+            depthTest={true}
+          />
+        </mesh>
+      </group>
+
+      {/* Spark Bursts */}
+      <SparkBurst frame={frame} triggerFrame={43} origin={[-1.0, 3.65, -0.1]} count={68} color="#fb923c" speed={0.28} seedOffset={1} />
+      <SparkBurst frame={frame} triggerFrame={138} origin={[0, 1.35, 0.15]} count={62} color="#fde047" speed={0.24} seedOffset={40} />
+    </group>
+  );
+};
+
+// ---------------------------------------------------------------------------
+// SCENE 2 [229–388]: WIDE 75-STORY SKYSCRAPER PLUNGE
+// ---------------------------------------------------------------------------
+
+const Scene2WidePlunge: React.FC<{ frame: number }> = ({ frame }) => {
+  const local = frame - 229;
+  const scrollDist = Math.pow(local / 12, 1.35) * 1.45;
+
+  const markerTextures = useMemo(() => {
+    return ['75', '60', '45', '30', '15'].map((lbl) => ({
+      label: lbl,
+      tex: makeFloorMarkerTexture(lbl),
+    }));
+  }, []);
+
+  const jitter = Math.sin(local * 1.8) * 0.055;
+  const camEye: [number, number, number] = [
+    clampLerp(local, [0, 80, 160], [1.4, -0.8, 0.35]) + jitter * 0.4,
+    clampLerp(local, [0, 80, 160], [1.2, 0.6, 0.25]),
+    clampLerp(local, [0, 80, 160], [11.8, 10.6, 9.8]),
+  ];
+  const worldXform = computeWorldTransform(camEye, [0, 0.3, 0]);
+
+  return (
+    <group position={worldXform.position} quaternion={worldXform.quaternion}>
+      <ambientLight intensity={0.45} color="#cbd5e1" />
+      <directionalLight position={[6, 6, 8]} intensity={1.2} color="#93c5fd" castShadow />
+      <pointLight position={[0, -0.2, 2.5]} intensity={3.8} color="#f97316" distance={10} />
+      <pointLight position={[0, 2.5, 4.0]} intensity={2.4} color="#38bdf8" distance={14} />
+
+      {/* Tall Empire State Inspired Cutaway Skyscraper Flanks */}
+      {[-3.2, 3.2].map((sx, sideIdx) => (
+        <group key={sx} position={[sx, 0, -0.4]}>
+          <mesh>
+            <boxGeometry args={[2.1, 24, 3.2]} />
+            <meshStandardMaterial color="#1e293b" roughness={0.7} metalness={0.45} depthWrite={true} depthTest={true} />
+          </mesh>
+          {/* Scrolling office floor slabs & glowing windows */}
+          {Array.from({ length: 12 }, (_, r) => {
+            const wy = ((r * 2.1 + scrollDist) % 25.2) - 12.6;
+            const lit = seededRandom(r * 17 + sideIdx * 99) > 0.45;
             return (
-              <mesh key={i} position={[Math.cos(a) * 0.75, Math.sin(a) * 1.25, 0]} rotation={[0, 0, Math.atan2(Math.sin(a) * 1.25, Math.cos(a) * 0.75) - Math.PI / 2]}>
-                <coneGeometry args={[0.09, len, 6]} />
-                <meshBasicMaterial color="#FF003C" toneMapped={false} transparent opacity={0.8} depthWrite={false} />
-              </mesh>
+              <group key={r} position={[0, wy, 1.62]}>
+                <mesh>
+                  <boxGeometry args={[2.15, 0.22, 0.14]} />
+                  <meshStandardMaterial color="#0f172a" depthWrite={true} depthTest={true} />
+                </mesh>
+                {lit && (
+                  <mesh position={[sideIdx === 0 ? -0.25 : 0.25, 0.9, 0.02]}>
+                    <planeGeometry args={[0.9, 0.65]} />
+                    <meshBasicMaterial color="#fde68a" transparent opacity={0.4} depthWrite={false} />
+                  </mesh>
+                )}
+              </group>
             );
           })}
-          <pointLight color="#FF003C" intensity={8} distance={5} />
         </group>
-      )}
-      {/* DOUBT chains, sparks and shockwave */}
-      {f >= 490 && f < 540 && (
-        <group>
-          <Chain a={[e.at[0] - 0.55, e.at[1] + 1.7, 0.15]} b={torso} reach={ease(f, 490, 502)} sag={mix(0.35, 0.05, ease(f, 500, 512))} />
-          <Chain a={[e.at[0] - 0.4, e.at[1] + 1.1, 0.2]} b={[torso[0], torso[1] - 0.35, 0.22]} reach={ease(f, 494, 506)} sag={mix(0.45, 0.08, ease(f, 504, 516))} />
-        </group>
-      )}
-      {f >= 540 && f < 570 && (
-        <group>
-          <mesh position={torso} scale={0.3 + (f - 540) * 0.2}>
-            <torusGeometry args={[1, 0.035, 8, 48]} />
-            <meshBasicMaterial color="#FFE9B0" toneMapped={false} transparent opacity={kf(f, [540, 566], [1, 0])} depthWrite={false} />
-          </mesh>
-          <Particles count={60} geo={() => new THREE.OctahedronGeometry(0.045)} colors={['#FF003C', '#FFD166', '#FFFFFF']} opacity={kf(f, [550, 569], [1, 0])} set={(i, o) => {
-            const t = (f - 540) / 30;
-            o.position.set(22.5 + (seeded(i) - 0.5) * 8 * t + seeded(i + 1), stairY(22.5) + 1.2 + (seeded(i + 2) - 0.3) * 6 * t - 4 * t * t, 0.2 + seeded(i + 3) * t);
-          }} />
-          <pointLight position={torso} color="#FFE0A0" intensity={kf(f, [540, 565], [30, 0])} distance={8} />
-        </group>
-      )}
-      {/* red lightning around swollen EGO */}
-      {f >= 700 && f < 760 && [0, 1, 2, 3].map((i) => (
-        <Glow key={i} p={[30.9 + (seeded(i + Math.floor(f / 2)) - 0.5) * 2.2, 28.6 + (seeded(i + 7 + Math.floor(f / 2)) - 0.5) * 2.6, 0.3]} s={[0.04, 0.7, 0.04]} c="#FF003C" r={[0, 0, (seeded(i + f) - 0.5) * 2.4]} />
       ))}
-      {/* cracks, then ash */}
-      {f >= 760 && e.visible && [0, 1, 2, 3, 4].map((i) => (
-        <Glow key={i} p={[30.9 + (seeded(i) - 0.5) * 0.25, 28 + i * 0.35, 0.45]} s={[0.03, 0.4, 0.02]} c="#FFF4D6" r={[0, 0, (seeded(i + 3) - 0.5) * 2]} />
-      ))}
-      {f >= 766 && f < 815 && (
-        <Particles count={140} geo={() => new THREE.TetrahedronGeometry(0.06)} colors={['#3A3A42', '#5B1A28', '#FF5A36']} opacity={kf(f, [792, 814], [1, 0])} set={(i, o) => {
-          const t = Math.max(0, f - 766 - seeded(i) * 16) / 30;
-          o.position.set(30.9 + (seeded(i + 1) - 0.5) * 0.9 + (seeded(i + 2) - 0.3) * t, 27.1 + seeded(i + 3) * 3.2 + t * (1 + seeded(i + 4) * 2), 0.2 + (seeded(i + 5) - 0.5) * 0.5);
-          o.rotation.set(t * 4, i, t * 3);
-          o.scale.setScalar(t > 0 ? 1 : 0.01);
-        }} />
-      )}
-      {/* rain */}
-      <Particles count={260} geo={() => new THREE.BoxGeometry(0.008, 0.42, 0.008)} colors={['#9FB4DA']} opacity={0.4} set={(i, o) => {
-        const fall = (((seeded(i + 1) * 14 - f * 0.42) % 14) + 14) % 14;
-        o.position.set(cx - 6 + seeded(i) * 12 + fall * 0.2, cy - 7 + fall, -4 + seeded(i + 2) * 6);
-        o.rotation.set(0, 0, -0.2);
-      }} />
-      {flash !== undefined && (
-        <group>
-          <Bolt x={cx + (flash % 2 ? -1.4 : 1.6)} y={cy + 5} seed={flash} />
-          <directionalLight position={[2, 5, 8]} color="#BFD0FF" intensity={1.8} />
-        </group>
-      )}
-      {/* doorway on the summit */}
-      {f >= 690 && (
-        <group position={[36, 28, -2.6]}>
-          <Glow p={[0, 1.5, 0]} s={[1.3, 3, 0.05]} c="#FFBF69" />
-          <mesh position={[0, 3, 0]}>
-            <circleGeometry args={[0.65, 32, 0, Math.PI]} />
-            <meshBasicMaterial color="#FFBF69" toneMapped={false} />
+
+      {/* Dark recessed center shaft back wall */}
+      <mesh position={[0, 0, -2.1]}>
+        <boxGeometry args={[4.4, 24, 0.35]} />
+        <meshStandardMaterial color="#0b1120" roughness={0.85} depthWrite={true} depthTest={true} />
+      </mesh>
+
+      {/* Scrolling horizontal steel shaft beams */}
+      {Array.from({ length: 10 }, (_, idx) => {
+        const y = ((idx * 2.4 + scrollDist) % 24) - 12;
+        return (
+          <mesh key={idx} position={[0, y, -1.7]}>
+            <boxGeometry args={[4.2, 0.22, 0.28]} />
+            <meshStandardMaterial color="#334155" metalness={0.7} roughness={0.35} depthWrite={true} depthTest={true} />
           </mesh>
-          {[-0.78, 0.78].map((x) => (
-            <Box key={x} p={[x, 1.5, 0.05]} s={[0.26, 3, 0.4]} c="#3A4258" />
-          ))}
-          <mesh position={[0, 3, 0.05]}>
-            <torusGeometry args={[0.78, 0.13, 12, 32, Math.PI]} />
-            <meshStandardMaterial color="#3A4258" roughness={0.75} depthWrite depthTest />
+        );
+      })}
+
+      {/* Glowing 3D Floor Marker Sprites scrolling past 75 -> 60 -> 45 -> 30 -> 15 */}
+      {markerTextures.map((m, idx) => {
+        const passFrame = 18 + idx * 32;
+        const y = (passFrame - local) * -0.26;
+        if (y < -8 || y > 9) return null;
+        return (
+          <sprite key={m.label} position={[1.75, y, 0.85]} scale={[1.38, 0.86, 1]}>
+            <spriteMaterial map={m.tex} transparent depthTest={false} />
+          </sprite>
+        );
+      })}
+
+      {/* Plunging Elevator Car */}
+      <group position={[jitter * 0.6, 0.4 + Math.sin(local * 0.35) * 0.14, -0.3]}>
+        <OutlinedPart
+          geometry={<boxGeometry args={[2.1, 2.35, 1.75]} />}
+          color="#374151"
+          outlineScale={1.04}
+          metalness={0.62}
+          roughness={0.38}
+        />
+        {/* Brass Art Deco trim */}
+        <mesh position={[0, 1.05, 0.88]}>
+          <boxGeometry args={[2.1, 0.16, 0.08]} />
+          <meshStandardMaterial color="#d97706" metalness={0.8} roughness={0.28} depthWrite={true} depthTest={true} />
+        </mesh>
+        <mesh position={[0, -1.05, 0.88]}>
+          <boxGeometry args={[2.1, 0.16, 0.08]} />
+          <meshStandardMaterial color="#d97706" metalness={0.8} roughness={0.28} depthWrite={true} depthTest={true} />
+        </mesh>
+        {/* Red-orange emergency window glow */}
+        <mesh position={[0, 0.05, 0.9]}>
+          <boxGeometry args={[1.35, 1.15, 0.04]} />
+          <meshBasicMaterial color={Math.sin(local * 0.7) > 0 ? '#fb923c' : '#ef4444'} depthWrite={true} depthTest={true} />
+        </mesh>
+        {/* Trailing broken cable ends whipping above car roof */}
+        {[-0.55, 0, 0.55].map((cx, i) => (
+          <mesh key={cx} position={[cx, 1.85, 0]} rotation={[0.1, 0, Math.sin(local * 0.9 + i * 2) * 0.28]}>
+            <cylinderGeometry args={[0.045, 0.045, 1.45, 8]} />
+            <meshStandardMaterial color="#64748b" metalness={0.8} roughness={0.35} depthWrite={true} depthTest={true} />
           </mesh>
-          <pointLight position={[0, 1.6, 0.8]} color="#FF9F1C" intensity={14} distance={6} />
-        </group>
-      )}
+        ))}
+      </group>
+
+      {/* High-speed upward wind streaks */}
+      <SpeedLines frame={local} count={60} radiusX={2.9} radiusZ={1.8} heightSpan={15} speed={1.15} color="#7dd3fc" />
     </group>
   );
 };
 
-const SkyDome: React.FC = () => {
-  const geo = useMemo(() => {
-    const g = new THREE.SphereGeometry(80, 32, 48);
-    const pos = g.attributes.position;
-    const colors: number[] = [];
-    const c = new THREE.Color();
-    const low = new THREE.Color('#FF9F1C');
-    const mid = new THREE.Color('#FFBF69');
-    const high = new THREE.Color('#2EC4B6');
-    for (let i = 0; i < pos.count; i++) {
-      const u = pos.getY(i) / 80;
-      if (u < 0.06) c.copy(low).lerp(mid, Math.max(0, u + 0.08) / 0.14);
-      else c.copy(mid).lerp(high, Math.min(1, (u - 0.06) / 0.28));
-      colors.push(c.r, c.g, c.b);
-    }
-    g.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
-    return g;
-  }, []);
-  return (
-    <mesh geometry={geo} position={[62, 29, 0]}>
-      <meshBasicMaterial vertexColors side={THREE.BackSide} fog={false} depthWrite={false} />
-    </mesh>
-  );
-};
+// ---------------------------------------------------------------------------
+// SCENE 3 [389–569]: THE JUMP MYTH — SMUG STICKMAN & CHALKBOARD
+// ---------------------------------------------------------------------------
 
-const SunScene: React.FC<{f: number}> = ({f}) => (
-  <group>
-    <SkyDome />
-    <mesh position={[58, 30.4, -40]}>
-      <circleGeometry args={[3, 48]} />
-      <meshBasicMaterial color="#FFF2C2" toneMapped={false} fog={false} />
-    </mesh>
-    {/* summit meadow and stone tiles */}
-    <Box p={[63, 27.7, -1.5]} s={[18, 0.6, 7]} c="#5E8F4A" />
-    {Array.from({length: 9}, (_, i) => (
-      <Box key={i} p={[59 + i * 0.62, 27.99, 0.1]} s={[0.52, 0.03, 0.9]} c="#D9C7A4" />
-    ))}
-    <Particles count={220} geo={() => new THREE.ConeGeometry(0.03, 0.2, 4)} colors={['#79AE55', '#8FC062', '#6A9C4C']} set={(i, o) => {
-      const front = i % 3 === 0;
-      o.position.set(56 + seeded(i) * 14, 28.08, front ? 0.75 + seeded(i + 1) : -0.7 - seeded(i + 1) * 3.8);
-      o.rotation.set(0, 0, Math.sin(f / 20 + i) * 0.15);
-    }} />
-    {/* rolling hills */}
-    {[
-      [52, 22, -18, 9, '#4E7D52'], [66, 21, -20, 10, '#5C8B55'], [78, 22, -24, 11, '#40705A'],
-      [44, 23, -30, 12, '#8A8F7A'], [60, 22, -34, 11, '#7E8A80'], [74, 24, -38, 12, '#97927C'],
-    ].map(([x, y, z, r, c]) => (
-      <mesh key={`${x}`} position={[x as number, y as number, z as number]} scale={[1.7, 0.7, 1]}>
-        <sphereGeometry args={[r as number, 32, 24]} />
-        <meshStandardMaterial color={c as string} roughness={1} depthWrite depthTest />
-      </mesh>
-    ))}
-    {/* sunlit desk and stool */}
-    <group position={[63.3, 28, 0]}>
-      <Box p={[0.08, 1.04, -0.05]} s={[1, 0.09, 0.85]} c="#C8925A" />
-      {[-0.34, 0.48].map((x) => [-0.4, 0.3].map((z) => <Box key={`${x}${z}`} p={[x, 0.5, z]} s={[0.07, 1, 0.07]} c="#A8743F" />))}
-      <Box p={[0.3, 1.33, -0.1]} s={[0.04, 0.45, 0.6]} c="#2F3542" r={[0, 0, -0.2]} />
-      <Box p={[0.0, 1.1, -0.05]} s={[0.32, 0.03, 0.5]} c="#E9ECF1" />
-      <Box p={[0.2, 1.17, 0.27]} s={[0.12, 0.16, 0.12]} c="#2EC4B6" />
-      <Box p={[-0.78, 0.52, 0]} s={[0.46, 0.09, 0.5]} c="#C8925A" />
-      <Box p={[-0.78, 0.24, 0]} s={[0.1, 0.48, 0.1]} c="#A8743F" />
-    </group>
-    {/* sunbeams */}
-    {[0, 1, 2, 3].map((i) => (
-      <mesh key={i} position={[59 + i * 1.8, 31, -2.5]} rotation={[0, 0, 0.5]}>
-        <planeGeometry args={[0.35 + seeded(i) * 0.3, 8]} />
-        <meshBasicMaterial color="#FFE2A8" transparent opacity={0.07 + 0.025 * Math.sin(f / 18 + i)} depthWrite={false} blending={THREE.AdditiveBlending} />
-      </mesh>
-    ))}
-  </group>
-);
+const Scene3ChalkboardMyth: React.FC<{ frame: number }> = ({ frame }) => {
+  const local = frame - 389;
+  const boardTex = useMemo(() => makeChalkboardTexture(), []);
 
-/* ============================ LIGHTING ============================ */
-const Lights: React.FC<{f: number}> = ({f}) => {
-  const sunny = f >= 870;
-  const {look} = camera(f);
-  const target = useMemo(() => new THREE.Object3D(), []);
-  target.position.set(...look);
-  target.updateMatrixWorld();
+  const hitX = frame >= 466;
+  const xSpring = spring({
+    frame: Math.max(0, frame - 466),
+    fps: 30,
+    config: { damping: 10, stiffness: 260, mass: 0.7 },
+  });
+  const xZ = hitX ? interpolate(xSpring, [0, 1], [5.8, -0.22]) : 99;
+  const xScale = hitX ? interpolate(xSpring, [0, 1], [2.4, 1.0]) : 0;
+
+  const xShake = shakeOffset(frame, 466, 22, 0.3);
+
+  const camEye: [number, number, number] = [
+    clampLerp(local, [0, 77, 180], [-0.35, -0.15, 0.2]) + xShake[0],
+    clampLerp(local, [0, 77, 180], [2.45, 2.55, 2.4]) + xShake[1],
+    clampLerp(local, [0, 77, 180], [11.6, 10.6, 11.0]) + xShake[2],
+  ];
+  const worldXform = computeWorldTransform(camEye, [0, 2.3, -0.1]);
+
   return (
-    <>
-      <primitive object={target} />
-      <ambientLight color={sunny ? '#FFE3C0' : '#8C97C0'} intensity={sunny ? 0.8 : 0.55} />
-      <hemisphereLight args={[sunny ? '#BFF3EC' : '#5E6C99', sunny ? '#7A5A30' : '#0D0F14', 0.6]} />
-      <directionalLight
-        target={target}
-        position={[look[0] + (sunny ? -5 : -3), look[1] + 6, look[2] + 6]}
-        color={sunny ? '#FFC27A' : '#C3CDF0'}
-        intensity={sunny ? 2.2 : 1.3}
-        castShadow
-        shadow-mapSize-width={1024}
-        shadow-mapSize-height={1024}
-        shadow-camera-left={-7}
-        shadow-camera-right={7}
-        shadow-camera-top={8}
-        shadow-camera-bottom={-8}
-        shadow-bias={-0.0008}
+    <group position={worldXform.position} quaternion={worldXform.quaternion}>
+      <ambientLight intensity={0.62} color="#e2e8f0" />
+      <directionalLight position={[4, 8, 8]} intensity={1.25} color="#fff7ed" castShadow />
+      <pointLight position={[-2.5, 4.5, 3.5]} intensity={2.2} color="#38bdf8" distance={14} />
+
+      {/* Grounded Studio Floor */}
+      <mesh position={[0, -0.02, 0]} rotation={[-Math.PI / 2, 0, 0]} receiveShadow>
+        <planeGeometry args={[18, 18]} />
+        <meshStandardMaterial color="#172033" roughness={0.85} metalness={0.12} depthWrite={true} depthTest={true} />
+      </mesh>
+      <mesh position={[0, -0.01, -0.5]} rotation={[-Math.PI / 2, 0, 0]}>
+        <ringGeometry args={[2.1, 2.18, 32]} />
+        <meshBasicMaterial color="#334155" depthWrite={true} depthTest={true} />
+      </mesh>
+
+      {/* Standing Wooden Chalkboard Easel (Cleanly elevated above stickman & below captions) */}
+      <group position={[0.15, 0, -0.65]}>
+        {/* Wooden easel legs grounded at y = 0 */}
+        <mesh position={[-1.45, 1.85, 0]} rotation={[0, 0, -0.06]} castShadow>
+          <boxGeometry args={[0.14, 3.7, 0.16]} />
+          <meshStandardMaterial color="#78350f" roughness={0.75} depthWrite={true} depthTest={true} />
+        </mesh>
+        <mesh position={[1.45, 1.85, 0]} rotation={[0, 0, 0.06]} castShadow>
+          <boxGeometry args={[0.14, 3.7, 0.16]} />
+          <meshStandardMaterial color="#78350f" roughness={0.75} depthWrite={true} depthTest={true} />
+        </mesh>
+        {/* Board frame */}
+        <OutlinedPart
+          position={[0, 3.52, 0.05]}
+          geometry={<boxGeometry args={[3.72, 2.58, 0.16]} />}
+          color="#78350f"
+          outlineScale={1.03}
+          roughness={0.72}
+        />
+        {/* Chalkboard Canvas Front Face */}
+        <mesh position={[0, 3.52, 0.145]}>
+          <planeGeometry args={[3.44, 2.32]} />
+          <meshStandardMaterial map={boardTex} roughness={0.92} depthWrite={true} depthTest={true} />
+        </mesh>
+      </group>
+
+      {/* Giant 3D Red "X" Slamming onto Chalkboard at frame 466 */}
+      {hitX && (
+        <group position={[0.15, 3.52, xZ]} scale={[xScale, xScale, xScale]}>
+          <OutlinedPart
+            rotation={[0, 0, Math.PI / 4]}
+            geometry={<boxGeometry args={[3.1, 0.42, 0.24]} />}
+            color="#ef4444"
+            outlineScale={1.06}
+            emissive="#991b1b"
+            emissiveIntensity={0.35}
+            roughness={0.32}
+          />
+          <OutlinedPart
+            rotation={[0, 0, -Math.PI / 4]}
+            geometry={<boxGeometry args={[3.1, 0.42, 0.24]} />}
+            color="#ef4444"
+            outlineScale={1.06}
+            emissive="#991b1b"
+            emissiveIntensity={0.35}
+            roughness={0.32}
+          />
+        </group>
+      )}
+
+      {/* Smug Explainer Stickman with Black Glasses (strictly in front of easel, feet grounded at y=0) */}
+      <Stickman
+        position={[-0.95, 0, 1.05]}
+        rotation={[0, 0.28, 0]}
+        scale={0.96}
+        glasses={true}
+        expression={hitX ? 'shock' : 'smug'}
+        pose={hitX ? 'recoil' : 'point'}
+        frame={local}
       />
-      <directionalLight target={target} position={[look[0] + 5, look[1] + 3, look[2] - 5]} color={sunny ? '#FF9F1C' : '#6F7CFF'} intensity={1.4} />
-    </>
+
+      {/* Dust puff when X slams */}
+      <SparkBurst frame={frame} triggerFrame={466} origin={[0.15, 3.52, -0.15]} count={36} color="#f8fafc" speed={0.14} seedOffset={77} />
+    </group>
   );
 };
 
-/* ============================ 3D LABELS ============================ */
-const Label: React.FC<{text: string; p: V3; show: boolean; size: number; color: string; onReady: (k: string) => void; k?: string}> = ({text, p, show, size, color, onReady, k = text}) => (
-  <group position={p} visible={show}>
-    <Billboard>
-      <Text fontSize={size} color={color} anchorX="center" anchorY="middle" outlineWidth={size * 0.09} outlineColor="#0D0F14" letterSpacing={0.06} onSync={() => onReady(k)}>
-        {text}
-        <meshBasicMaterial color={color} toneMapped={false} />
-      </Text>
-    </Billboard>
+// ---------------------------------------------------------------------------
+// SCENE 4 [570–780]: INSIDE THE ELEVATOR — BETTY LOU BRACING
+// ---------------------------------------------------------------------------
+
+const Scene4BettyInside: React.FC<{ frame: number }> = ({ frame }) => {
+  const local = frame - 570;
+  const woodTex = useMemo(() => makeWoodPanelTexture(), []);
+
+  const vibX = Math.sin(local * 2.1) * 0.032;
+  const vibY = Math.cos(local * 2.7) * 0.024;
+  const bulbFlicker = 1.65 + (Math.sin(local * 1.1) > 0.72 ? -0.95 : 0.25);
+
+  const camEye: [number, number, number] = [
+    clampLerp(local, [0, 210], [0.65, 0.28]) + vibX,
+    clampLerp(local, [0, 210], [1.65, 1.25]) + vibY,
+    clampLerp(local, [0, 210], [6.4, 5.25]),
+  ];
+  const worldXform = computeWorldTransform(camEye, [-0.35, 0.92, -0.45]);
+
+  return (
+    <group position={worldXform.position} quaternion={worldXform.quaternion}>
+      <ambientLight intensity={0.34} color="#94a3b8" />
+      {/* Flickering warm vintage overhead bulb */}
+      <pointLight position={[0, 2.55, 0.1]} intensity={bulbFlicker * 1.8} color="#fbbf24" distance={9} />
+      <pointLight position={[-1.4, 1.1, 1.8]} intensity={1.8} color="#38bdf8" distance={8} />
+
+      {/* Elevator Box Interior Cutaway */}
+      <group position={[vibX * 0.35, vibY * 0.35, 0]}>
+        {/* Steel checkered floor */}
+        <mesh position={[0, 0, 0]} receiveShadow>
+          <boxGeometry args={[2.8, 0.18, 2.6]} />
+          <meshStandardMaterial color="#1e293b" metalness={0.6} roughness={0.55} depthWrite={true} depthTest={true} />
+        </mesh>
+        {/* Ceiling */}
+        <mesh position={[0, 2.85, 0]}>
+          <boxGeometry args={[2.8, 0.2, 2.6]} />
+          <meshStandardMaterial color="#1e293b" metalness={0.5} roughness={0.6} depthWrite={true} depthTest={true} />
+        </mesh>
+        {/* Back paneled wood wall */}
+        <mesh position={[0, 1.42, -1.25]} receiveShadow>
+          <boxGeometry args={[2.8, 2.8, 0.14]} />
+          <meshStandardMaterial map={woodTex} roughness={0.68} depthWrite={true} depthTest={true} />
+        </mesh>
+        {/* Left paneled wood wall */}
+        <mesh position={[-1.35, 1.42, 0]} receiveShadow>
+          <boxGeometry args={[0.14, 2.8, 2.6]} />
+          <meshStandardMaterial map={woodTex} roughness={0.68} depthWrite={true} depthTest={true} />
+        </mesh>
+        {/* Brass handrails */}
+        <mesh position={[0, 0.95, -1.08]} rotation={[0, 0, Math.PI / 2]}>
+          <cylinderGeometry args={[0.04, 0.04, 2.4, 12]} />
+          <meshStandardMaterial color="#f59e0b" metalness={0.85} roughness={0.22} depthWrite={true} depthTest={true} />
+        </mesh>
+        <mesh position={[-1.18, 0.95, 0]} rotation={[Math.PI / 2, 0, 0]}>
+          <cylinderGeometry args={[0.04, 0.04, 2.2, 12]} />
+          <meshStandardMaterial color="#f59e0b" metalness={0.85} roughness={0.22} depthWrite={true} depthTest={true} />
+        </mesh>
+
+        {/* Overhead caged bulb */}
+        <mesh position={[0, 2.64, 0]}>
+          <sphereGeometry args={[0.14, 12, 12]} />
+          <meshBasicMaterial color={bulbFlicker > 1.2 ? '#fef08a' : '#f59e0b'} depthWrite={true} depthTest={true} />
+        </mesh>
+
+        {/* Right edge grated iron scissor gate framing cutaway opening */}
+        {Array.from({ length: 7 }, (_, i) => (
+          <mesh key={i} position={[1.28, 1.42, -1.0 + i * 0.36]}>
+            <cylinderGeometry args={[0.028, 0.028, 2.75, 8]} />
+            <meshStandardMaterial color="#475569" metalness={0.8} roughness={0.35} depthWrite={true} depthTest={true} />
+          </mesh>
+        ))}
+
+        {/* Stickman Betty Lou tucked tightly in back-left corner bracing */}
+        <Stickman
+          position={[-0.68, 0.08, -0.58]}
+          rotation={[0, 0.62, 0]}
+          scale={0.95}
+          isBetty={true}
+          bandage={true}
+          expression="scared"
+          pose="brace"
+          frame={local}
+        />
+      </group>
+
+      {/* Sparks & dust streaks hurtling past open right side / outside gate */}
+      <SpeedLines frame={local} count={40} radiusX={1.2} radiusZ={1.2} heightSpan={8} speed={0.95} color="#fdba74" />
+      <group position={[1.85, 0, 0.2]}>
+        <SpeedLines frame={local + 19} count={32} radiusX={0.8} radiusZ={1.5} heightSpan={8} speed={1.1} color="#e2e8f0" />
+      </group>
+    </group>
+  );
+};
+
+// ---------------------------------------------------------------------------
+// SCENE 5 [781–1026]: PHYSICS DIAGRAM — COILED CABLE SPRING
+// ---------------------------------------------------------------------------
+
+const Scene5CableSpring: React.FC<{ frame: number }> = ({ frame }) => {
+  const local = frame - 781;
+  const cableTex = useMemo(() => makeCableTexture(), []);
+  const springLabelTex = useMemo(
+    () => makeTextBadgeTexture('CABLE SPRING', 'SHOCK ABSORBER', '#0f172a', '#facc15', '#fef9c3'),
+    []
+  );
+
+  // Cable loops begin piling up at frame 858 (local = 77)
+  const pileProgress = clampLerp(frame, [852, 922], [0, 1]);
+
+  // Helical 3D spring geometry built procedurally once
+  const helixGeo = useMemo(() => {
+    const pts: THREE.Vector3[] = [];
+    const turns = 5.5;
+    const steps = 90;
+    for (let i = 0; i <= steps; i++) {
+      const t = i / steps;
+      const angle = t * turns * Math.PI * 2;
+      const r = 1.15;
+      pts.push(new THREE.Vector3(Math.cos(angle) * r, t * 2.1, Math.sin(angle) * r));
+    }
+    const curve = new THREE.CatmullRomCurve3(pts);
+    return new THREE.TubeGeometry(curve, 96, 0.085, 10, false);
+  }, []);
+
+  // Coil loops deterministic layout
+  const cableLoops = useMemo(() => {
+    return Array.from({ length: 18 }, (_, i) => ({
+      x: (seededRandom(i * 11.1 + 3) - 0.5) * 1.15,
+      y: 0.14 + i * 0.095,
+      z: (seededRandom(i * 17.7 + 8) - 0.5) * 0.85,
+      rx: Math.PI / 2 + (seededRandom(i * 23.9) - 0.5) * 0.35,
+      ry: (seededRandom(i * 31.3) - 0.5) * 0.35,
+      r: 0.65 + seededRandom(i * 41.7) * 0.48,
+      tube: 0.068 + seededRandom(i * 53.3) * 0.022,
+    }));
+  }, []);
+
+  const springShow = clampLerp(frame, [925, 955], [0, 1]);
+  const compressCycle = frame < 955
+    ? 1.0
+    : 1.0 - 0.46 * Math.pow(Math.sin(Math.min(Math.PI, ((frame - 955) / 68) * Math.PI)), 1.2);
+  const carY = 2.68 + (compressCycle - 1.0) * 1.95 + (frame < 955 ? clampLerp(frame, [890, 955], [2.4, 0]) : 0);
+
+  const camEye: [number, number, number] = [
+    clampLerp(local, [0, 120, 245], [0.95, 0.35, -0.4]),
+    clampLerp(local, [0, 120, 245], [2.35, 2.15, 2.3]),
+    clampLerp(local, [0, 120, 245], [10.4, 9.5, 9.8]),
+  ];
+  const worldXform = computeWorldTransform(camEye, [0, 1.85, 0]);
+
+  return (
+    <group position={worldXform.position} quaternion={worldXform.quaternion}>
+      <ambientLight intensity={0.58} color="#cbd5e1" />
+      <directionalLight position={[4, 9, 8]} intensity={1.35} color="#f8fafc" castShadow />
+      <pointLight position={[0, 1.6, 3.2]} intensity={3.2 * springShow + 1.0} color="#facc15" distance={10} />
+
+      {/* Clean blueprint shaft backdrop */}
+      <mesh position={[0, 3.2, -1.8]}>
+        <planeGeometry args={[10, 12]} />
+        <meshStandardMaterial color="#0b1222" roughness={0.9} depthWrite={true} depthTest={true} />
+      </mesh>
+      {/* Concrete basement floor */}
+      <mesh position={[0, -0.3, 0]} receiveShadow>
+        <boxGeometry args={[4.8, 0.6, 3.4]} />
+        <meshStandardMaterial color="#475569" roughness={0.88} depthWrite={true} depthTest={true} />
+      </mesh>
+      {/* Shaft side walls */}
+      {[-1.95, 1.95].map((wx) => (
+        <mesh key={wx} position={[wx, 3.6, -0.2]}>
+          <boxGeometry args={[0.35, 8.2, 2.9]} />
+          <meshStandardMaterial color="#1e293b" roughness={0.65} metalness={0.35} depthWrite={true} depthTest={true} />
+        </mesh>
+      ))}
+      {/* Thin blueprint horizontal guide bars */}
+      {[1, 2, 3, 4, 5].map((hy) => (
+        <mesh key={hy} position={[0, hy, -1.65]}>
+          <boxGeometry args={[3.6, 0.025, 0.02]} />
+          <meshBasicMaterial color="#1e3a5f" depthWrite={true} depthTest={true} />
+        </mesh>
+      ))}
+
+      {/* Coiled Steel Cable Pile */}
+      <group scale={[1, Math.max(0.01, compressCycle * 0.92 + 0.08), 1]}>
+        {cableLoops.map((loop, idx) => {
+          const threshold = idx / cableLoops.length;
+          if (pileProgress < threshold) return null;
+          const dropT = Math.min(1, (pileProgress - threshold) * 8);
+          const loopY = loop.y + (1 - easeOutCubic(dropT)) * 4.5;
+          return (
+            <mesh
+              key={idx}
+              position={[loop.x, loopY, loop.z]}
+              rotation={[loop.rx, loop.ry, 0]}
+              castShadow
+            >
+              <torusGeometry args={[loop.r, loop.tube, 10, 22]} />
+              <meshStandardMaterial
+                map={cableTex}
+                color="#94a3b8"
+                metalness={0.82}
+                roughness={0.36}
+                depthWrite={true}
+                depthTest={true}
+              />
+            </mesh>
+          );
+        })}
+      </group>
+
+      {/* Glowing 3D Helical Spring Icon Overlay */}
+      {springShow > 0.01 && (
+        <mesh geometry={helixGeo} position={[0, 0.05, 0.15]} scale={[1, Math.max(0.25, compressCycle), 1]}>
+          <meshStandardMaterial
+            color="#facc15"
+            emissive="#eab308"
+            emissiveIntensity={0.85 * springShow}
+            transparent
+            opacity={0.78 * springShow}
+            metalness={0.6}
+            roughness={0.2}
+            depthWrite={true}
+            depthTest={true}
+          />
+        </mesh>
+      )}
+
+      {/* Descending Elevator Car Silhouette Testing the Spring */}
+      <group position={[0, carY, 0]}>
+        <OutlinedPart
+          geometry={<boxGeometry args={[2.55, 1.45, 1.9]} />}
+          color="#334155"
+          outlineScale={1.04}
+          metalness={0.6}
+          roughness={0.38}
+        />
+        <mesh position={[0, -0.74, 0]}>
+          <boxGeometry args={[2.55, 0.12, 1.92]} />
+          <meshStandardMaterial color="#f59e0b" metalness={0.75} roughness={0.3} depthWrite={true} depthTest={true} />
+        </mesh>
+      </group>
+
+      {/* Crisp Offline Sprite Label */}
+      {springShow > 0.15 && (
+        <sprite position={[0, 4.18, 1.1]} scale={[2.8, 1.05, 1]}>
+          <spriteMaterial map={springLabelTex} transparent opacity={springShow} depthTest={false} />
+        </sprite>
+      )}
+    </group>
+  );
+};
+
+// ---------------------------------------------------------------------------
+// SCENE 6 [1027–1228]: TIGHT-CLEARANCE AIR CUSHION PISTON
+// ---------------------------------------------------------------------------
+
+const Scene6AirCushion: React.FC<{ frame: number }> = ({ frame }) => {
+  const local = frame - 1027;
+  const airLabelTex = useMemo(
+    () => makeTextBadgeTexture('AIR CUSHION', 'PISTON EFFECT', '#0f172a', '#22d3ee', '#cffafe'),
+    []
+  );
+
+  // Strong ease-out deceleration mimicking pneumatic air cushion
+  const fallT = easeOutCubic(Math.min(1, local / 165));
+  const carY = 4.6 - fallT * 2.75;
+  const cushionHeight = Math.max(0.55, carY - 0.72);
+  const arrowShow = clampLerp(frame, [1095, 1125], [0, 1]);
+  const pressureGlow = clampLerp(frame, [1050, 1130, 1200], [0.22, 0.65, 0.88]);
+
+  const camEye: [number, number, number] = [
+    clampLerp(local, [0, 100, 202], [-0.45, 0.15, 0.35]),
+    clampLerp(local, [0, 100, 202], [2.45, 2.05, 1.9]),
+    clampLerp(local, [0, 100, 202], [10.6, 9.6, 9.2]),
+  ];
+  const worldXform = computeWorldTransform(camEye, [0, 1.85, 0]);
+
+  const arrowXs = [-1.02, -0.34, 0.34, 1.02];
+
+  return (
+    <group position={worldXform.position} quaternion={worldXform.quaternion}>
+      <ambientLight intensity={0.55} color="#cbd5e1" />
+      <directionalLight position={[4, 8, 8]} intensity={1.25} color="#f8fafc" castShadow />
+      <pointLight position={[0, 1.0, 2.8]} intensity={3.2 * pressureGlow + 1.0} color="#22d3ee" distance={10} />
+
+      {/* Concrete basement floor */}
+      <mesh position={[0, -0.3, 0]} receiveShadow>
+        <boxGeometry args={[4.6, 0.6, 3.2]} />
+        <meshStandardMaterial color="#475569" roughness={0.88} depthWrite={true} depthTest={true} />
+      </mesh>
+
+      {/* Ultra-tight shaft walls (inner width = 3.04 vs car width = 2.74 -> 0.15 gap!) */}
+      {[-1.7, 1.7].map((wx) => (
+        <mesh key={wx} position={[wx, 3.4, -0.1]}>
+          <boxGeometry args={[0.36, 7.8, 2.6]} />
+          <meshStandardMaterial color="#1e293b" roughness={0.62} metalness={0.45} depthWrite={true} depthTest={true} />
+        </mesh>
+      ))}
+      {/* Glowing cyan gap markers highlighting tight clearance */}
+      {[-1.47, 1.47].map((gx) => (
+        <mesh key={gx} position={[gx, 2.6, 1.24]}>
+          <boxGeometry args={[0.045, 5.2, 0.04]} />
+          <meshBasicMaterial color="#38bdf8" transparent opacity={0.75} depthWrite={false} />
+        </mesh>
+      ))}
+
+      {/* Back dark slate wall */}
+      <mesh position={[0, 3.4, -1.6]}>
+        <planeGeometry args={[8.5, 10.5]} />
+        <meshStandardMaterial color="#09101f" roughness={0.92} depthWrite={true} depthTest={true} />
+      </mesh>
+
+      {/* Compressed Glowing Cyan Air Cushion Volume */}
+      <mesh position={[0, cushionHeight / 2, 0]}>
+        <boxGeometry args={[2.86, cushionHeight, 1.85]} />
+        <meshStandardMaterial
+          color="#06b6d4"
+          emissive="#22d3ee"
+          emissiveIntensity={pressureGlow * 1.1}
+          transparent
+          opacity={0.18 + pressureGlow * 0.28}
+          depthWrite={false}
+          depthTest={true}
+        />
+      </mesh>
+
+      {/* Glowing Cyan Upward Pressure Arrows */}
+      {arrowShow > 0.01 &&
+        arrowXs.map((ax, i) => {
+          const pulse = Math.sin(local * 0.25 + i * 0.9) * 0.08;
+          const aH = Math.max(0.45, Math.min(1.45, cushionHeight * 0.72 + pulse));
+          const baseY = 0.14;
+          return (
+            <group key={ax} position={[ax, baseY, 0.65]} scale={[arrowShow, arrowShow, arrowShow]}>
+              <mesh position={[0, aH * 0.42, 0]}>
+                <cylinderGeometry args={[0.068, 0.068, aH * 0.8, 10]} />
+                <meshBasicMaterial color="#22d3ee" depthWrite={true} depthTest={true} />
+              </mesh>
+              <mesh position={[0, aH * 0.9, 0]}>
+                <coneGeometry args={[0.17, 0.34, 12]} />
+                <meshBasicMaterial color="#a5f3fc" depthWrite={true} depthTest={true} />
+              </mesh>
+            </group>
+          );
+        })}
+
+      {/* Tiny cyan air slip particles squeezing through tight side gaps */}
+      <group position={[-1.46, 2.2, 0.55]}>
+        <SpeedLines frame={local} count={14} radiusX={0.04} radiusZ={0.2} heightSpan={3.8} speed={0.22} color="#67e8f9" />
+      </group>
+      <group position={[1.46, 2.2, 0.55]}>
+        <SpeedLines frame={local + 9} count={14} radiusX={0.04} radiusZ={0.2} heightSpan={3.8} speed={0.22} color="#67e8f9" />
+      </group>
+
+      {/* Tight-fitting Elevator Car Decelerating Smoothly */}
+      <group position={[0, carY, 0]}>
+        <OutlinedPart
+          geometry={<boxGeometry args={[2.74, 1.48, 1.95]} />}
+          color="#334155"
+          outlineScale={1.03}
+          metalness={0.62}
+          roughness={0.36}
+        />
+        {/* Brass trim & glowing cyan bottom reflection */}
+        <mesh position={[0, -0.73, 0]}>
+          <boxGeometry args={[2.76, 0.12, 1.98]} />
+          <meshStandardMaterial
+            color="#22d3ee"
+            emissive="#06b6d4"
+            emissiveIntensity={pressureGlow * 0.9}
+            depthWrite={true}
+            depthTest={true}
+          />
+        </mesh>
+        <mesh position={[0, 0.1, 0.99]}>
+          <boxGeometry args={[1.45, 0.88, 0.04]} />
+          <meshStandardMaterial color="#f59e0b" emissive="#d97706" emissiveIntensity={0.45} depthWrite={true} depthTest={true} />
+        </mesh>
+      </group>
+
+      {/* Sprite Badge */}
+      {arrowShow > 0.1 && (
+        <sprite position={[0, 4.15, 1.1]} scale={[2.8, 1.05, 1]}>
+          <spriteMaterial map={airLabelTex} transparent opacity={arrowShow} depthTest={false} />
+        </sprite>
+      )}
+    </group>
+  );
+};
+
+// ---------------------------------------------------------------------------
+// SCENE 7 [1229–1380]: SOFT LANDING, TROPHY & WORLD RECORD
+// ---------------------------------------------------------------------------
+
+const GoldenTrophy: React.FC<{ position: [number, number, number]; scale?: number }> = ({
+  position,
+  scale = 1,
+}) => (
+  <group position={position} scale={scale}>
+    {/* Base pedestal */}
+    <OutlinedPart
+      position={[0, 0.06, 0]}
+      geometry={<boxGeometry args={[0.28, 0.12, 0.28]} />}
+      color="#78350f"
+      outlineScale={1.08}
+    />
+    {/* Stem */}
+    <mesh position={[0, 0.22, 0]} castShadow>
+      <cylinderGeometry args={[0.045, 0.07, 0.22, 12]} />
+      <meshStandardMaterial color="#facc15" metalness={0.9} roughness={0.18} depthWrite={true} depthTest={true} />
+    </mesh>
+    {/* Cup bowl */}
+    <OutlinedPart
+      position={[0, 0.44, 0]}
+      geometry={<cylinderGeometry args={[0.2, 0.11, 0.3, 16]} />}
+      color="#facc15"
+      metalness={0.9}
+      roughness={0.18}
+      emissive="#ca8a04"
+      emissiveIntensity={0.35}
+      outlineScale={1.07}
+    />
+    {/* Side handles */}
+    <mesh position={[-0.21, 0.45, 0]} rotation={[0, 0, Math.PI / 2]}>
+      <torusGeometry args={[0.09, 0.022, 8, 14, Math.PI]} />
+      <meshStandardMaterial color="#fde047" metalness={0.9} roughness={0.18} depthWrite={true} depthTest={true} />
+    </mesh>
+    <mesh position={[0.21, 0.45, 0]} rotation={[0, 0, -Math.PI / 2]}>
+      <torusGeometry args={[0.09, 0.022, 8, 14, Math.PI]} />
+      <meshStandardMaterial color="#fde047" metalness={0.9} roughness={0.18} depthWrite={true} depthTest={true} />
+    </mesh>
   </group>
 );
 
-const Labels: React.FC<{f: number; onReady: (k: string) => void}> = ({f, onReady}) => {
-  const e = ego(f);
-  const fear = (hit: number, duck: boolean): {p: V3; show: boolean} => {
-    const x = hero(hit).at[0] + (hit - f) * 0.14;
-    const hop = duck ? 1.75 * Math.exp(-(((f - hit) / 9) ** 2)) : 0;
-    return {p: [x, stairY(x) + 1.1 + hop, 0.3], show: f >= hit - 14 && f <= hit + 22};
-  };
-  const screens = (x: number, y: number, i: number): {p: V3; show: boolean} => ({p: [x, y + Math.sin(f / 16 + i) * 0.05, -0.82], show: f >= 140 + i * 12 && f < 278});
+const Scene7WorldRecord: React.FC<{ frame: number }> = ({ frame }) => {
+  const local = frame - 1229;
+  const cableTex = useMemo(() => makeCableTexture(), []);
+  const badgeTex = useMemo(
+    () => makeTextBadgeTexture('WORLD RECORD', '1,000 FT FREE FALL', '#0f172a', '#facc15', '#ffffff'),
+    []
+  );
+
+  // Soft landing onto coiled cables at frame 1237 (local = 8)
+  const settleSpring = spring({
+    frame: Math.max(0, frame - 1237),
+    fps: 30,
+    config: { damping: 11, stiffness: 120, mass: 1.1 },
+  });
+  const carY = frame < 1237
+    ? clampLerp(frame, [1229, 1237], [3.0, 2.2])
+    : interpolate(settleSpring, [0, 1], [2.2, 1.98]);
+
+  const doorOpen = clampLerp(frame, [1252, 1286], [0, 0.85]);
+  const bettyWalk = smoothStep(clampLerp(frame, [1262, 1300], [0, 1]));
+  const bettyZ = interpolate(bettyWalk, [0, 1], [0.05, 1.58]);
+  const badgeSpring = spring({
+    frame: Math.max(0, frame - 1272),
+    fps: 30,
+    config: { damping: 10, stiffness: 190, mass: 0.7 },
+  });
+
+  const landShake = shakeOffset(frame, 1237, 16, 0.14);
+
+  const camEye: [number, number, number] = [
+    clampLerp(local, [0, 150], [0.55, -0.35]) + landShake[0],
+    clampLerp(local, [0, 150], [2.15, 2.55]) + landShake[1],
+    clampLerp(local, [0, 150], [9.8, 8.2]),
+  ];
+  const worldXform = computeWorldTransform(camEye, [0, 1.9, 0.4]);
+
+  const pileLoops = useMemo(
+    () =>
+      Array.from({ length: 12 }, (_, i) => ({
+        x: (seededRandom(i * 15.1 + 4) - 0.5) * 1.1,
+        y: 0.12 + i * 0.068,
+        z: (seededRandom(i * 21.3 + 6) - 0.5) * 0.75,
+        r: 0.75 + seededRandom(i * 33.7) * 0.35,
+      })),
+    []
+  );
+
   return (
-    <>
-      <Label text="EGO" p={[e.at[0], e.at[1] + 2.55 * e.scale + 0.25, e.at[2]]} show={e.visible && f >= 55} size={0.26} color="#FFFFFF" onReady={onReady} />
-      <Label text="ALREADY THE BEST" p={[0.15, 3.4, -0.8]} show={f >= 98 && f < 135} size={0.19} color="#FFD8F6" onReady={onReady} />
-      <Label text="LIKES" {...screens(6.65, 3.0, 0)} size={0.24} color="#DFFBFF" onReady={onReady} />
-      <Label text="PRAISE" {...screens(8.0, 3.55, 1)} size={0.22} color="#DFFBFF" onReady={onReady} />
-      <Label text="100%" {...screens(9.2, 2.85, 2)} size={0.26} color="#DFFBFF" onReady={onReady} />
-      <Label text="FEAR" k="fear1" {...fear(436, false)} size={0.25} color="#FF6B81" onReady={onReady} />
-      <Label text="FEAR" k="fear2" {...fear(471, true)} size={0.25} color="#FF6B81" onReady={onReady} />
-      <Label text="DOUBT" p={[hero(f).at[0] + 1, hero(f).at[1] + 2.75, 0.4]} show={f >= 496 && f < 540} size={0.28} color="#FF4D6D" onReady={onReady} />
-    </>
+    <group position={worldXform.position} quaternion={worldXform.quaternion}>
+      <ambientLight intensity={0.6} color="#e2e8f0" />
+      <directionalLight position={[4, 9, 8]} intensity={1.45} color="#fef3c7" castShadow />
+      <pointLight position={[0, 2.4, 3.2]} intensity={3.2} color="#facc15" distance={11} />
+      <pointLight position={[-3.0, 2.5, 2.0]} intensity={2.0} color="#38bdf8" distance={10} />
+
+      {/* Basement concrete floor */}
+      <mesh position={[0, -0.25, 0]} receiveShadow>
+        <boxGeometry args={[12, 0.5, 10]} />
+        <meshStandardMaterial color="#334155" roughness={0.88} depthWrite={true} depthTest={true} />
+      </mesh>
+      {/* Front landing step where Betty steps cleanly at y = 0 */}
+      <mesh position={[0, 0.02, 1.7]} receiveShadow>
+        <boxGeometry args={[2.6, 0.06, 1.3]} />
+        <meshStandardMaterial color="#475569" roughness={0.75} depthWrite={true} depthTest={true} />
+      </mesh>
+
+      {/* Dark recessed basement shaft wall */}
+      <mesh position={[0, 3.8, -1.7]}>
+        <boxGeometry args={[6.4, 9.2, 0.4]} />
+        <meshStandardMaterial color="#0f172a" roughness={0.88} depthWrite={true} depthTest={true} />
+      </mesh>
+
+      {/* Soft coiled steel cable cushion resting cleanly on floor */}
+      <group position={[0, 0, -0.2]}>
+        {pileLoops.map((lp, idx) => (
+          <mesh key={idx} position={[lp.x, lp.y, lp.z]} rotation={[Math.PI / 2, 0, 0]}>
+            <torusGeometry args={[lp.r, 0.065, 8, 20]} />
+            <meshStandardMaterial map={cableTex} color="#94a3b8" metalness={0.82} roughness={0.35} depthWrite={true} depthTest={true} />
+          </mesh>
+        ))}
+      </group>
+
+      {/* Brass & Steel Elevator Car Resting Softly on Cable Cushion */}
+      <group position={[0, carY, -0.2]}>
+        {/* Back/side housing */}
+        <OutlinedPart
+          position={[0, 0, -0.75]}
+          geometry={<boxGeometry args={[2.8, 2.7, 0.4]} />}
+          color="#374151"
+          outlineScale={1.02}
+          metalness={0.6}
+        />
+        <mesh position={[-1.32, 0, 0]}>
+          <boxGeometry args={[0.2, 2.7, 1.7]} />
+          <meshStandardMaterial color="#374151" metalness={0.6} roughness={0.4} depthWrite={true} depthTest={true} />
+        </mesh>
+        <mesh position={[1.32, 0, 0]}>
+          <boxGeometry args={[0.2, 2.7, 1.7]} />
+          <meshStandardMaterial color="#374151" metalness={0.6} roughness={0.4} depthWrite={true} depthTest={true} />
+        </mesh>
+        <mesh position={[0, 1.32, 0]}>
+          <boxGeometry args={[2.85, 0.22, 1.78]} />
+          <meshStandardMaterial color="#b45309" metalness={0.8} roughness={0.28} depthWrite={true} depthTest={true} />
+        </mesh>
+        <mesh position={[0, -1.26, 0]}>
+          <boxGeometry args={[2.85, 0.2, 1.78]} />
+          <meshStandardMaterial color="#374151" metalness={0.7} roughness={0.38} depthWrite={true} depthTest={true} />
+        </mesh>
+        {/* Warm golden interior glow */}
+        <mesh position={[0, 0, -0.5]}>
+          <planeGeometry args={[2.35, 2.3]} />
+          <meshBasicMaterial color="#fde68a" depthWrite={true} depthTest={true} />
+        </mesh>
+
+        {/* Sliding Steel & Brass Doors */}
+        <mesh position={[-0.64 - doorOpen, 0, 0.88]}>
+          <boxGeometry args={[1.24, 2.38, 0.1]} />
+          <meshStandardMaterial color="#d97706" metalness={0.78} roughness={0.3} depthWrite={true} depthTest={true} />
+        </mesh>
+        <mesh position={[0.64 + doorOpen, 0, 0.88]}>
+          <boxGeometry args={[1.24, 2.38, 0.1]} />
+          <meshStandardMaterial color="#d97706" metalness={0.78} roughness={0.3} depthWrite={true} depthTest={true} />
+        </mesh>
+      </group>
+
+      {/* Betty Lou Stepping Out Holding Golden Trophy */}
+      {frame >= 1254 && (
+        <group position={[0, 0.05, bettyZ]}>
+          <Stickman
+            position={[0, 0, 0]}
+            rotation={[0, 0, 0]}
+            scale={0.96}
+            isBetty={true}
+            expression="happy"
+            pose="celebrate"
+            frame={local}
+          />
+          {/* Trophy raised in her right hand */}
+          <GoldenTrophy position={[0.58, 1.76 + Math.abs(Math.sin(local * 0.16)) * 0.06, 0.28]} scale={0.96} />
+        </group>
+      )}
+
+      {/* Glowing WORLD RECORD Badge Sprite */}
+      {frame >= 1272 && (
+        <sprite
+          position={[0, 3.85, 1.65]}
+          scale={[3.35 * badgeSpring, 1.26 * badgeSpring, 1]}
+        >
+          <spriteMaterial map={badgeTex} transparent depthTest={false} />
+        </sprite>
+      )}
+
+      {/* Soft landing dust puff + celebratory gold sparkles */}
+      <SparkBurst frame={frame} triggerFrame={1237} origin={[0, 0.45, 0.6]} count={36} color="#cbd5e1" speed={0.14} seedOffset={101} />
+      <SparkBurst frame={frame} triggerFrame={1272} origin={[0, 2.6, 1.7]} count={48} color="#fde047" speed={0.18} seedOffset={202} />
+    </group>
   );
 };
 
-/* ============================ SCENE ============================ */
-const LABEL_COUNT = 8;
+// ---------------------------------------------------------------------------
+// EXACT WORD-TIMESTAMP CAPTIONS (UPPER-CENTER SAFE ZONE: top 22%)
+// ---------------------------------------------------------------------------
+
+interface CaptionChunk {
+  text: string;
+  start: number;
+  end: number;
+  accent?: string;
+}
+
+const CAPTION_CHUNKS: CaptionChunk[] = [
+  { text: 'IN 1945,', start: 0.06, end: 1.14, accent: '#facc15' },
+  { text: 'A BOMBER PLANE', start: 1.28, end: 1.98, accent: '#fb923c' },
+  { text: 'CRASHED STRAIGHT', start: 2.08, end: 3.04, accent: '#f87171' },
+  { text: 'INTO THE EMPIRE', start: 3.10, end: 3.70 },
+  { text: 'STATE BUILDING', start: 3.80, end: 4.34 },
+  { text: 'AND SEVERED', start: 4.40, end: 4.90, accent: '#fb923c' },
+  { text: 'EVERY CABLE', start: 4.98, end: 5.64, accent: '#facc15' },
+  { text: 'ON BETTY LOU', start: 5.70, end: 6.26 },
+  { text: "OLIVER'S ELEVATOR.", start: 6.38, end: 7.28 },
+  { text: 'SHE WAS TRAPPED', start: 7.62, end: 8.12, accent: '#f87171' },
+  { text: 'INSIDE, FALLING', start: 8.16, end: 9.02 },
+  { text: '75 STORIES', start: 9.14, end: 10.28, accent: '#facc15' },
+  { text: 'TOWARD A CONCRETE', start: 10.34, end: 11.04 },
+  { text: 'BASEMENT AT', start: 11.10, end: 11.62 },
+  { text: 'LETHAL SPEED.', start: 11.80, end: 12.62, accent: '#f87171' },
+  { text: 'EVERYONE THINKS', start: 12.96, end: 13.44 },
+  { text: 'YOU CAN JUST', start: 13.46, end: 13.84 },
+  { text: 'JUMP RIGHT', start: 13.92, end: 14.32, accent: '#facc15' },
+  { text: 'BEFORE IT HITS', start: 14.36, end: 14.82 },
+  { text: 'THE BOTTOM.', start: 14.86, end: 15.30 },
+  { text: 'TRY THAT,', start: 15.54, end: 15.92, accent: '#f87171' },
+  { text: "AND YOU'RE STILL", start: 16.06, end: 16.58 },
+  { text: 'HITTING THE FLOOR', start: 16.60, end: 17.12 },
+  { text: 'AT 60 MILES', start: 17.16, end: 18.20, accent: '#facc15' },
+  { text: 'AN HOUR.', start: 18.22, end: 18.62 },
+  { text: "BETTY DIDN'T JUMP.", start: 19.00, end: 19.68, accent: '#38bdf8' },
+  { text: "SHE COULDN'T", start: 19.88, end: 20.12 },
+  { text: 'EVEN STAND.', start: 20.16, end: 20.78 },
+  { text: 'WITH BROKEN BONES', start: 21.06, end: 21.82, accent: '#f87171' },
+  { text: 'FROM THE INITIAL', start: 21.84, end: 22.36 },
+  { text: 'CRASH, ALL SHE', start: 22.42, end: 23.14 },
+  { text: 'COULD DO WAS', start: 23.18, end: 23.64 },
+  { text: 'BRACE AGAINST', start: 23.70, end: 24.22, accent: '#facc15' },
+  { text: 'THE CORNER', start: 24.26, end: 24.70 },
+  { text: 'AND WAIT FOR', start: 24.74, end: 25.20 },
+  { text: 'IMPACT.', start: 25.26, end: 25.66, accent: '#fb923c' },
+  { text: 'YOU SEE,', start: 26.02, end: 26.28 },
+  { text: 'SHE HAD TWO', start: 26.40, end: 26.94, accent: '#facc15' },
+  { text: 'HIDDEN THINGS', start: 27.02, end: 27.56 },
+  { text: 'SAVING HER LIFE.', start: 27.64, end: 28.26, accent: '#4ade80' },
+  { text: 'THOUSANDS OF FEET', start: 28.60, end: 29.36, accent: '#facc15' },
+  { text: 'OF SNAPPED STEEL', start: 29.40, end: 30.16 },
+  { text: 'CABLE HAD PILED', start: 30.24, end: 30.98 },
+  { text: 'UP AT THE', start: 31.04, end: 31.36 },
+  { text: 'BOTTOM OF', start: 31.42, end: 31.70 },
+  { text: 'THE SHAFT,', start: 31.74, end: 32.18 },
+  { text: 'ACTING LIKE A', start: 32.48, end: 32.92 },
+  { text: 'GIANT METAL', start: 32.98, end: 33.54 },
+  { text: 'SPRING.', start: 33.66, end: 34.00, accent: '#facc15' },
+  { text: 'PLUS, THE ELEVATOR', start: 34.22, end: 35.16 },
+  { text: 'FIT THE SHAFT', start: 35.22, end: 35.84 },
+  { text: 'SO TIGHTLY', start: 36.00, end: 36.88, accent: '#22d3ee' },
+  { text: 'THAT TRAPPED AIR', start: 36.92, end: 37.58, accent: '#22d3ee' },
+  { text: 'UNDERNEATH ACTED', start: 37.62, end: 38.36 },
+  { text: 'LIKE A GIANT', start: 38.40, end: 39.02 },
+  { text: 'CUSHION,', start: 39.12, end: 39.46, accent: '#22d3ee' },
+  { text: 'SLOWING THE CRASH.', start: 39.70, end: 40.54 },
+  { text: 'SHE SURVIVED A', start: 40.96, end: 41.90, accent: '#4ade80' },
+  { text: '1,000-FOOT', start: 41.96, end: 42.74, accent: '#facc15' },
+  { text: 'FREE FALL,', start: 42.82, end: 43.28 },
+  { text: 'SETTING A', start: 43.42, end: 43.70 },
+  { text: 'GUINNESS WORLD', start: 43.74, end: 44.22, accent: '#facc15' },
+  { text: 'RECORD THAT', start: 44.28, end: 44.74 },
+  { text: 'STILL STANDS', start: 44.86, end: 45.38 },
+  { text: 'TODAY.', start: 45.42, end: 45.72, accent: '#facc15' },
+];
+
+const CaptionsOverlay: React.FC<{ frame: number; fps: number }> = ({ frame, fps }) => {
+  const sec = frame / fps;
+  const active = CAPTION_CHUNKS.find((c) => sec >= c.start - 0.04 && sec <= c.end + 0.14);
+  if (!active) return null;
+
+  const startFrame = Math.round(active.start * fps);
+  const pop = spring({
+    frame: Math.max(0, frame - startFrame),
+    fps,
+    config: { damping: 12, stiffness: 280, mass: 0.6 },
+  });
+  const scale = interpolate(pop, [0, 1], [0.78, 1]);
+
+  return (
+    <div
+      style={{
+        position: 'absolute',
+        top: '22%',
+        left: '50%',
+        transform: `translate(-50%, -50%) scale(${scale})`,
+        maxWidth: '88%',
+        textAlign: 'center',
+        pointerEvents: 'none',
+        zIndex: 20,
+      }}
+    >
+      <span
+        style={{
+          fontFamily: '"Arial Black", Impact, Helvetica, sans-serif',
+          fontSize: 66,
+          fontWeight: 900,
+          lineHeight: 1.08,
+          letterSpacing: 1.5,
+          color: active.accent ?? '#ffffff',
+          WebkitTextStroke: '11px #000000',
+          paintOrder: 'stroke fill',
+          textShadow: '0 8px 22px rgba(0,0,0,0.68)',
+          display: 'inline-block',
+        }}
+      >
+        {active.text}
+      </span>
+    </div>
+  );
+};
+
+// ---------------------------------------------------------------------------
+// SFX CUES (HYGIENE CLAMPED, MAX 1 PER FRAME, BALANCED BELOW VOICEOVER)
+// ---------------------------------------------------------------------------
+
+interface SfxCue {
+  from: number;
+  file: string;
+  volume: number;
+  maxLen: number;
+}
+
+const SFX_CUES: SfxCue[] = [
+  { from: 43, file: 'sfx/impact.wav', volume: 0.58, maxLen: 45 },
+  { from: 138, file: 'sfx/impact.wav', volume: 0.52, maxLen: 45 },
+  { from: 229, file: 'sfx/whoosh.wav', volume: 0.45, maxLen: 45 },
+  { from: 389, file: 'sfx/pop.wav', volume: 0.48, maxLen: 45 },
+  { from: 466, file: 'sfx/stamp.wav', volume: 0.60, maxLen: 45 },
+  { from: 570, file: 'sfx/whoosh.wav', volume: 0.38, maxLen: 45 },
+  { from: 858, file: 'sfx/whoosh.wav', volume: 0.48, maxLen: 45 },
+  { from: 1027, file: 'sfx/whoosh.wav', volume: 0.40, maxLen: 45 },
+  { from: 1237, file: 'sfx/impact.wav', volume: 0.52, maxLen: 45 },
+  { from: 1272, file: 'sfx/ding.wav', volume: 0.55, maxLen: 45 },
+];
+
+// ---------------------------------------------------------------------------
+// ROOT SCENE COMPONENT
+// ---------------------------------------------------------------------------
 
 export const Scene: React.FC = () => {
   const frame = useCurrentFrame();
-  const {width, height} = useVideoConfig();
-  const [fontGate] = useState(() => {
-    const handle = delayRender('label fonts');
-    const ready = new Set<string>();
-    let done = false;
-    const finish = () => {
-      if (!done) {
-        done = true;
-        continueRender(handle);
-      }
-    };
-    setTimeout(finish, 20000);
-    return (k: string) => {
-      ready.add(k);
-      if (ready.size >= LABEL_COUNT) finish();
-    };
-  });
+  const { width, height, fps, durationInFrames } = useVideoConfig();
 
-  const act = frame < 330 ? 'room' : frame < 870 ? 'storm' : 'sun';
-  const h = hero(frame);
-  const e = ego(frame);
-  const bg = act === 'sun' ? '#FFBF69' : '#0D0F14';
-
-  /* crown: carried by EGO, worn, then slammed */
-  const headTop = h.at[1] + hipHeight(h.p) + 1.33;
-  const worn: V3 = [h.at[0], headTop, h.at[2]];
-  let crown: V3 = worn;
-  if (frame < 90) crown = mix3([e.at[0] - 0.35, mix(1.7, 3.15, ease(frame, 70, 80)), 0.1], worn, ease(frame, 80, 90));
-  if (frame >= 270) crown = mix3([7.4, 2.9, 0.1], [7.95, 0.09, 0.3], ease(frame, 272, 276));
-
-  const whiteout = kf(frame, [856, 869, 871, 892], [0, 1, 1, 0]);
-  const impact = kf(frame, [275, 276, 281], [0, 0.55, 0]);
+  // Brief dark vignette pulse on sharp story cuts
+  const cutFlash =
+    frame >= 227 && frame <= 232
+      ? 0.25
+      : frame >= 387 && frame <= 392
+        ? 0.2
+        : frame >= 568 && frame <= 573
+          ? 0.22
+          : frame >= 779 && frame <= 784
+            ? 0.2
+            : frame >= 1025 && frame <= 1030
+              ? 0.18
+              : frame >= 1227 && frame <= 1232
+                ? 0.22
+                : 0;
 
   return (
-    <div style={{width, height, position: 'relative', backgroundColor: bg}}>
-      <SoundTrack />
-      <ThreeCanvas width={width} height={height} shadows="soft" camera={{fov: 40, near: 0.1, far: 220, position: [0, 1.9, 9.3]}}>
-        <color attach="background" args={[bg]} />
-        <fogExp2 attach="fog" args={[act === 'sun' ? '#FFC98A' : '#0D0F14', act === 'sun' ? 0.009 : 0.028]} />
-        <CameraRig frame={frame} />
-        <Lights f={frame} />
-        {act === 'room' && <RoomScene f={frame} />}
-        {act === 'storm' && <StormScene f={frame} />}
-        {act === 'sun' && <SunScene f={frame} />}
-        <Man at={h.at} yaw={h.yaw} p={h.p} s={HERO} hip={h.hip} tipZ={h.tipZ} />
-        {e.visible && act !== 'sun' && <Man at={e.at} yaw={e.yaw} p={e.p} s={EGO} scale={e.scale} />}
-        {frame >= 48 && frame < 277 && <Crown p={crown} tilt={frame > 94 && frame < 108 ? -0.12 : 0} />}
-        <Labels f={frame} onReady={fontGate} />
-        <EffectComposer multisampling={0}>
-          <Bloom mipmapBlur luminanceThreshold={0.85} intensity={0.65} />
-          <Vignette eskil={false} offset={0.2} darkness={0.45} />
-        </EffectComposer>
+    <div style={{ width, height, position: 'relative', backgroundColor: '#0f172a', overflow: 'hidden' }}>
+      {/* Primary Voiceover */}
+      <Audio src={staticFile('voiceover.mp3')} volume={1.0} />
+
+      {/* Synchronized SFX Sequences */}
+      {SFX_CUES.map((cue, idx) => {
+        const remaining = durationInFrames - cue.from;
+        if (remaining < 5) return null;
+        const len = Math.min(cue.maxLen, remaining);
+        return (
+          <Sequence key={`${cue.file}-${idx}`} from={cue.from} durationInFrames={len}>
+            <Audio src={staticFile(cue.file)} volume={cue.volume} />
+          </Sequence>
+        );
+      })}
+
+      {/* 3D Canvas (Headless Chromium --gl=swangle Safe) */}
+      <ThreeCanvas
+        width={width}
+        height={height}
+        shadows
+        dpr={1}
+        camera={{ position: [0, 0, 10], fov: 44, near: 0.1, far: 180 }}
+        gl={{ antialias: true, powerPreference: 'high-performance' }}
+      >
+        <color attach="background" args={['#0f172a']} />
+        <fogExp2 attach="fog" args={['#0f172a', 0.022]} />
+
+        {frame < 229 && <Scene1BomberImpact frame={frame} />}
+        {frame >= 229 && frame < 389 && <Scene2WidePlunge frame={frame} />}
+        {frame >= 389 && frame < 570 && <Scene3ChalkboardMyth frame={frame} />}
+        {frame >= 570 && frame < 781 && <Scene4BettyInside frame={frame} />}
+        {frame >= 781 && frame < 1027 && <Scene5CableSpring frame={frame} />}
+        {frame >= 1027 && frame < 1229 && <Scene6AirCushion frame={frame} />}
+        {frame >= 1229 && <Scene7WorldRecord frame={frame} />}
       </ThreeCanvas>
-      <div style={{position: 'absolute', inset: 0, backgroundColor: '#FFE7B8', opacity: Math.max(whiteout, impact), pointerEvents: 'none'}} />
+
+      {/* Subtle studio vignette framing */}
+      <div
+        style={{
+          position: 'absolute',
+          inset: 0,
+          pointerEvents: 'none',
+          background:
+            'radial-gradient(ellipse at center, rgba(15,23,42,0) 56%, rgba(2,6,23,0.58) 100%)',
+        }}
+      />
+
+      {/* Micro cut-transition pulse */}
+      {cutFlash > 0 && (
+        <div
+          style={{
+            position: 'absolute',
+            inset: 0,
+            backgroundColor: '#020617',
+            opacity: cutFlash,
+            pointerEvents: 'none',
+          }}
+        />
+      )}
+
+      {/* High-Contrast Upper-Center Dynamic Captions */}
+      <CaptionsOverlay frame={frame} fps={fps} />
     </div>
   );
 };
