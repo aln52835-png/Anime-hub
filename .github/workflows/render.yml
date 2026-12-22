@@ -24,7 +24,7 @@ jobs:
         run: npm install --legacy-peer-deps
 
       - name: Render 3D Video
-        run: npx remotion render src/index.ts MyComp out/video.mp4 --gl=angle
+        run: npx remotion render src/index.ts MyComp out/video.mp4 --gl=swangle
 
       - name: Upload MP4 Artifact
         uses: actions/upload-artifact@v4
