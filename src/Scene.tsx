@@ -2256,21 +2256,8 @@ export const OneDayShort: React.FC<OneDayShortProps> = ({ audioSrc }) => {
 /* ============================================================================
    9. REMOTION ROOT & REGISTRATION
 ============================================================================ */
-
-export const RemotionRoot: React.FC = () => {
-  return (
-    <Composition
-      id="OneDayShort"
-      component={OneDayShort}
-      durationInFrames={VIDEO_CONFIG.durationInFrames}
-      fps={VIDEO_CONFIG.fps}
-      width={VIDEO_CONFIG.width}
-      height={VIDEO_CONFIG.height}
-      defaultProps={{
-        audioSrc: undefined,
-      }}
-    />
-  );
+export const Scene: React.FC = () => {
+  return <OneDayShort />;
 };
 
-registerRoot(RemotionRoot);
+export default Scene;
