@@ -21,7 +21,7 @@ jobs:
           node-version: '20'
 
       - name: Install project packages
-        run: npm install
+        run: npm install --legacy-peer-deps
 
       - name: Render 3D Video
         run: npx remotion render src/index.ts MyComp out/video.mp4 --gl=angle
