@@ -2208,7 +2208,7 @@ export const Scene: React.FC = () => {
   return (
     <div style={{ width, height, position: 'relative', backgroundColor: '#0f172a', overflow: 'hidden' }}>
       {/* Primary Voiceover */}
-      <Audio src={staticFile('voiceover.mp3')} volume={1.0} />
+      <Audio src={staticFile('audio.mp3')} volume={1.0} />
 
       {/* Synchronized SFX Sequences */}
       {SFX_CUES.map((cue, idx) => {
